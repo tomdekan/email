@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,6 +25,7 @@ from picomail.core.sync import SyncEngine, SyncProgress, SyncStatus
 from picomail.ui.widgets.folder_tree import FolderTree
 from picomail.ui.widgets.message_list import MessageList
 from picomail.ui.widgets.message_view import MessageView
+from picomail.utils.async_helper import run_async
 
 if TYPE_CHECKING:
     from picomail.core.models import Account, Folder, Message
@@ -310,32 +310,65 @@ class MainWindow(QMainWindow):
     @Slot()
     def _on_compose(self) -> None:
         """Open compose window."""
-        # TODO: Implement compose window
-        self.sync_label.setText("Compose not yet implemented")
+        accounts = self.db.get_all_accounts()
+        if not accounts:
+            QMessageBox.warning(self, "Error", "No accounts configured. Add an account first.")
+            return
+
+        from picomail.ui.compose import ComposeWindow
+        self._compose_window = ComposeWindow(self.db, accounts, self)
+        self._compose_window.message_sent.connect(self._on_message_sent)
+        self._compose_window.show()
 
     @Slot()
     def _on_reply(self) -> None:
         """Reply to selected message."""
         message = self.message_list.get_selected_message()
         if message:
-            # TODO: Open compose window in reply mode
-            self.sync_label.setText("Reply not yet implemented")
+            self._open_compose_reply(message, "reply")
 
     @Slot()
     def _on_reply_all(self) -> None:
         """Reply all to selected message."""
         message = self.message_list.get_selected_message()
         if message:
-            # TODO: Open compose window in reply-all mode
-            self.sync_label.setText("Reply All not yet implemented")
+            self._open_compose_reply(message, "reply_all")
 
     @Slot()
     def _on_forward(self) -> None:
         """Forward selected message."""
         message = self.message_list.get_selected_message()
         if message:
-            # TODO: Open compose window in forward mode
-            self.sync_label.setText("Forward not yet implemented")
+            self._open_compose_reply(message, "forward")
+
+    def _open_compose_reply(self, message: Message, mode: str) -> None:
+        """Open compose window for reply/forward."""
+        accounts = self.db.get_all_accounts()
+        if not accounts:
+            QMessageBox.warning(self, "Error", "No accounts configured.")
+            return
+
+        # Load full message content if needed
+        if message.maildir_path and not message.body_text:
+            parsed = self.maildir.parse_message(message.maildir_path)
+            if parsed:
+                message.body_text = self.maildir.extract_body_text(parsed)
+
+        from picomail.ui.compose import ComposeWindow
+        self._compose_window = ComposeWindow(self.db, accounts, self)
+        self._compose_window.set_reply(message, mode)
+        self._compose_window.message_sent.connect(self._on_message_sent)
+        self._compose_window.show()
+
+    @Slot(object)
+    def _on_message_sent(self, message) -> None:
+        """Handle message sent from compose window."""
+        self.sync_label.setText("Message sent!")
+        # Refresh sent folder if viewing it
+        current_folder = self.folder_tree.get_selected_folder()
+        if current_folder and current_folder.folder_type.value == "sent":
+            messages = self.db.get_messages_for_folder(current_folder.id)
+            self.message_list.set_messages(messages)
 
     @Slot()
     def _on_archive(self) -> None:
@@ -357,7 +390,7 @@ class MainWindow(QMainWindow):
     def _on_refresh(self) -> None:
         """Refresh/sync all accounts."""
         self.sync_label.setText("Syncing...")
-        asyncio.create_task(self.sync_engine.sync_all_accounts())
+        run_async(self.sync_engine.sync_all_accounts())
 
     @Slot()
     def _on_command_palette(self) -> None:
@@ -382,7 +415,7 @@ class MainWindow(QMainWindow):
 
         # Trigger sync for the new account
         self.sync_label.setText(f"Syncing {account.name}...")
-        asyncio.create_task(self.sync_engine.sync_account(account))
+        run_async(self.sync_engine.sync_account(account))
 
     def _on_sync_progress(self, progress: SyncProgress) -> None:
         """Handle sync progress update."""
@@ -425,10 +458,13 @@ class MainWindow(QMainWindow):
             folders = self.db.get_folders_for_account(account.id)
             self.folder_tree.add_account(account, folders)
 
+        # Re-select inbox to show messages
+        self.folder_tree.select_unified_inbox()
+
     def closeEvent(self, event) -> None:
         """Handle window close."""
         # Stop sync engine
-        asyncio.create_task(self.sync_engine.stop())
+        run_async(self.sync_engine.stop())
 
         # Close database connection
         self.db.close()

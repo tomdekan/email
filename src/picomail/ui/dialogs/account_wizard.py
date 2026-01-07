@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, Signal, Slot
+
+from picomail.utils.async_helper import run_async
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -351,7 +352,7 @@ class TestConnectionPageWidget(QWidget):
         self.status_label.setText("Connecting...")
 
         # Run test in background
-        asyncio.create_task(self._test_connection())
+        run_async(self._test_connection())
 
     async def _test_connection(self) -> None:
         """Test the connection asynchronously."""

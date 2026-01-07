@@ -724,3 +724,54 @@ class Database:
             (folder_type,),
         )
         return cursor.fetchone()[0]
+
+    def get_known_addresses(self, limit: int = 500) -> list[str]:
+        """Get list of known email addresses for autocomplete.
+
+        Combines addresses from:
+        - Sent messages (To, Cc)
+        - Received messages (From)
+
+        Returns:
+            List of unique email addresses
+        """
+        addresses = set()
+
+        # Get From addresses from received messages
+        cursor = self.connection.execute(
+            """
+            SELECT DISTINCT from_address FROM messages
+            WHERE from_address IS NOT NULL AND from_address != ''
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        for row in cursor.fetchall():
+            if row[0]:
+                addresses.add(row[0])
+
+        # Get To addresses from sent messages
+        cursor = self.connection.execute(
+            """
+            SELECT DISTINCT to_addresses FROM messages m
+            JOIN folders f ON m.folder_id = f.id
+            WHERE f.folder_type = 'sent' AND to_addresses IS NOT NULL
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        for row in cursor.fetchall():
+            if row[0]:
+                # to_addresses is stored as JSON array
+                try:
+                    import json
+                    to_list = json.loads(row[0])
+                    for addr in to_list:
+                        if isinstance(addr, str):
+                            addresses.add(addr)
+                        elif isinstance(addr, dict) and "email" in addr:
+                            addresses.add(addr["email"])
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+        return sorted(addresses)[:limit]

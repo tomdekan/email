@@ -5,13 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPushButton,
     QSplitter,
     QStatusBar,
     QToolBar,
@@ -70,6 +71,11 @@ class MainWindow(QMainWindow):
 
         # Set up vim-style keybindings
         self._setup_keybindings()
+
+        # Pending send state
+        self._pending_send: dict | None = None
+        self._send_timer: QTimer | None = None
+        self._send_countdown = 0
 
     def _init_storage(self) -> None:
         """Initialize database and maildir storage."""
@@ -199,6 +205,18 @@ class MainWindow(QMainWindow):
         self.unread_label = QLabel("")
         self.status_bar.addPermanentWidget(self.unread_label)
 
+        # Pending send countdown (hidden by default)
+        self.send_countdown_label = QLabel("")
+        self.send_countdown_label.setStyleSheet("color: #ff6b6b; font-weight: bold;")
+        self.send_countdown_label.hide()
+        self.status_bar.addPermanentWidget(self.send_countdown_label)
+
+        # Undo send button (hidden by default)
+        self.undo_send_button = QPushButton("Undo Send")
+        self.undo_send_button.clicked.connect(self._on_undo_send)
+        self.undo_send_button.hide()
+        self.status_bar.addPermanentWidget(self.undo_send_button)
+
         # Last sync time
         self.last_sync_label = QLabel("")
         self.status_bar.addPermanentWidget(self.last_sync_label)
@@ -318,6 +336,7 @@ class MainWindow(QMainWindow):
         from picomail.ui.compose import ComposeWindow
         self._compose_window = ComposeWindow(self.db, accounts, self)
         self._compose_window.message_sent.connect(self._on_message_sent)
+        self._compose_window.message_queued.connect(self._on_message_queued)
         self._compose_window.show()
 
     @Slot()
@@ -358,6 +377,7 @@ class MainWindow(QMainWindow):
         self._compose_window = ComposeWindow(self.db, accounts, self)
         self._compose_window.set_reply(message, mode)
         self._compose_window.message_sent.connect(self._on_message_sent)
+        self._compose_window.message_queued.connect(self._on_message_queued)
         self._compose_window.show()
 
     @Slot(object)
@@ -369,6 +389,101 @@ class MainWindow(QMainWindow):
         if current_folder and current_folder.folder_type.value == "sent":
             messages = self.db.get_messages_for_folder(current_folder.id)
             self.message_list.set_messages(messages)
+
+    @Slot(object, bytes, object)
+    def _on_message_queued(self, account, raw_message: bytes, reply_to) -> None:
+        """Handle message queued for sending with delay."""
+        # Store pending send data
+        self._pending_send = {
+            "account": account,
+            "raw_message": raw_message,
+            "reply_to": reply_to,
+        }
+        self._send_countdown = 30  # 30 second delay
+
+        # Show countdown UI
+        self.send_countdown_label.setText(f"Sending in {self._send_countdown}s...")
+        self.send_countdown_label.show()
+        self.undo_send_button.show()
+        self.sync_label.setText("Message queued")
+
+        # Start countdown timer
+        self._send_timer = QTimer()
+        self._send_timer.timeout.connect(self._on_send_countdown_tick)
+        self._send_timer.start(1000)
+
+    @Slot()
+    def _on_send_countdown_tick(self) -> None:
+        """Handle countdown timer tick."""
+        self._send_countdown -= 1
+
+        if self._send_countdown <= 0:
+            self._send_timer.stop()
+            self._actually_send_message()
+        else:
+            self.send_countdown_label.setText(f"Sending in {self._send_countdown}s...")
+
+    @Slot()
+    def _on_undo_send(self) -> None:
+        """Cancel the pending send."""
+        if self._send_timer:
+            self._send_timer.stop()
+            self._send_timer = None
+
+        self._pending_send = None
+        self.send_countdown_label.hide()
+        self.undo_send_button.hide()
+        self.sync_label.setText("Send cancelled")
+
+    def _actually_send_message(self) -> None:
+        """Actually send the queued message."""
+        if not self._pending_send:
+            return
+
+        self.send_countdown_label.setText("Sending...")
+        self.undo_send_button.hide()
+
+        account = self._pending_send["account"]
+        raw_message = self._pending_send["raw_message"]
+
+        # Send asynchronously
+        run_async(self._send_message_async(account, raw_message))
+
+    async def _send_message_async(self, account, raw_message: bytes) -> None:
+        """Send the message asynchronously."""
+        try:
+            from picomail.core.models import BackendType
+
+            if account.backend_type == BackendType.IMAP:
+                from picomail.backends.imap_backend import IMAPBackend
+                backend = IMAPBackend(account)
+
+                from picomail.platform.keychain import CredentialManager
+                creds = CredentialManager(account.id)
+                password = creds.get_imap_password()
+
+                await backend.connect()
+                await backend.authenticate(password=password)
+                await backend.send_message(raw_message)
+                await backend.disconnect()
+
+            elif account.backend_type == BackendType.GMAIL:
+                from picomail.backends.gmail_backend import GmailBackend
+                backend = GmailBackend(account)
+                await backend.connect()
+                await backend.send_message(raw_message)
+                await backend.disconnect()
+
+            # Success
+            self._pending_send = None
+            self.send_countdown_label.hide()
+            self.sync_label.setText("Message sent!")
+
+        except Exception as e:
+            self._pending_send = None
+            self.send_countdown_label.hide()
+            self.sync_label.setText(f"Send failed: {e}")
+            QMessageBox.critical(self, "Send Failed", f"Failed to send message:\n{e}")
 
     @Slot()
     def _on_archive(self) -> None:

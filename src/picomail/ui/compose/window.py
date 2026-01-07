@@ -52,6 +52,7 @@ class ComposeWindow(QMainWindow):
     """
 
     message_sent = Signal(object)  # Message
+    message_queued = Signal(object, bytes, object)  # Account, raw_message, reply_to_message
     message_discarded = Signal()
 
     # Undo send delay in seconds
@@ -526,19 +527,22 @@ class ComposeWindow(QMainWindow):
                 if result != QMessageBox.StandardButton.Yes:
                     return
 
-        # Start undo send countdown
-        self._sending = True
-        self._send_countdown = self.UNDO_SEND_DELAY
+        # Build message and queue for sending
+        account_id = self.from_combo.currentData()
+        account = next((a for a in self.accounts if a.id == account_id), None)
 
-        # Disable send button and show countdown
-        self.send_action.setEnabled(False)
-        self.undo_send_button.show()
-        self._update_countdown()
+        if not account:
+            QMessageBox.warning(self, "Error", "No account selected.")
+            return
 
-        # Start timer
-        self._send_timer = QTimer()
-        self._send_timer.timeout.connect(self._countdown_tick)
-        self._send_timer.start(1000)
+        try:
+            raw_message = self._build_message(account)
+            # Emit signal with message data for main window to handle
+            self.message_queued.emit(account, raw_message, self._reply_to_message)
+            # Close compose window immediately
+            self.close()
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to prepare message:\n{e}")
 
     def _update_countdown(self) -> None:
         """Update the countdown display."""

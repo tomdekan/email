@@ -292,48 +292,54 @@ class IMAPBackend(AbstractBackend):
         if self._current_folder != folder_name:
             await self.select_folder(folder_name)
 
-        # Build UID range
+        # First, get UIDs using SEARCH (more reliable)
         if since_uid:
-            uid_range = f"{int(since_uid) + 1}:*"
+            search_criteria = f"UID {int(since_uid) + 1}:*"
         else:
-            uid_range = "1:*"
+            search_criteria = "ALL"
 
-        # Fetch envelope data
-        fetch_items = "(UID FLAGS ENVELOPE RFC822.SIZE)"
-        response = await self._client.uid("FETCH", uid_range, fetch_items)
+        search_response = await self._client.uid("SEARCH", search_criteria)
 
-        if response.result != "OK":
-            logger.warning("Fetch failed", response=response.lines)
+        if search_response.result != "OK":
+            logger.warning("SEARCH failed", response=search_response.lines)
             return []
 
-        messages = []
-        current_data = {}
-
-        for line in response.lines:
+        # Parse UIDs from search result
+        uids = []
+        for line in search_response.lines:
             if isinstance(line, bytes):
                 line = line.decode("utf-8", errors="replace")
+            # SEARCH response is like: "* SEARCH 1 2 3 4 5" or just numbers
+            parts = line.replace("* SEARCH", "").strip().split()
+            for part in parts:
+                if part.isdigit():
+                    uids.append(part)
 
-            # Parse FETCH response
-            if line.startswith("*") and "FETCH" in line:
-                if current_data:
-                    envelope = self._parse_envelope(current_data)
-                    if envelope:
-                        messages.append(envelope)
-                current_data = {"raw": line}
-            elif current_data:
-                current_data["raw"] += " " + line
+        if not uids:
+            logger.debug("No messages in folder", folder=folder_name)
+            return []
 
-        # Don't forget last message
-        if current_data:
-            envelope = self._parse_envelope(current_data)
-            if envelope:
-                messages.append(envelope)
+        # Apply limit (get most recent)
+        if limit and len(uids) > limit:
+            uids = uids[-limit:]
 
-        # Apply limit
-        if limit and len(messages) > limit:
-            messages = messages[-limit:]
+        logger.debug("Found UIDs", folder=folder_name, count=len(uids), uids=uids[:10])
 
-        logger.debug("Fetched message list", folder=folder_name, count=len(messages))
+        # Create basic envelopes with just UIDs - full data fetched during sync
+        messages = []
+        for uid in uids:
+            messages.append(MessageEnvelope(
+                uid=uid,
+                message_id=None,
+                subject=None,
+                from_address=None,
+                to_addresses=[],
+                cc_addresses=[],
+                date=None,
+                flags=[],
+                size=0,
+            ))
+
         return messages
 
     def _parse_envelope(self, data: dict) -> MessageEnvelope | None:

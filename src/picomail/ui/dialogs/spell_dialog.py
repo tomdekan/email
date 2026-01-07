@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, QThread, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QProgressDialog,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -18,6 +19,30 @@ from PySide6.QtWidgets import (
 import structlog
 
 logger = structlog.get_logger()
+
+
+class SpellCheckWorker(QObject):
+    """Worker to run spell check in background thread."""
+
+    finished = Signal(list)  # List of SpellCheckError
+    error = Signal(str)
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text = text
+
+    def run(self) -> None:
+        """Run spell check."""
+        try:
+            checker = SpellChecker()
+            if not checker.is_available:
+                self.finished.emit([])
+                return
+
+            errors = checker.check_text(self.text)
+            self.finished.emit(errors)
+        except Exception as e:
+            self.error.emit(str(e))
 
 
 class SpellCheckError:
@@ -384,6 +409,61 @@ class SpellCheckDialog(QDialog):
         Returns:
             Tuple of (was_accepted, corrected_text)
         """
+        # Run spell check in background thread with progress dialog
+        errors = []
+        error_occurred = None
+
+        # Create progress dialog
+        progress = QProgressDialog("Checking spelling...", "Skip", 0, 0, parent)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        # Create worker and thread
+        thread = QThread()
+        worker = SpellCheckWorker(text)
+        worker.moveToThread(thread)
+
+        def on_finished(result):
+            nonlocal errors
+            errors = result
+            thread.quit()
+
+        def on_error(err):
+            nonlocal error_occurred
+            error_occurred = err
+            thread.quit()
+
+        worker.finished.connect(on_finished)
+        worker.error.connect(on_error)
+        thread.started.connect(worker.run)
+        thread.finished.connect(progress.close)
+
+        thread.start()
+
+        # Show progress and wait
+        progress.exec()
+
+        # If user cancelled or thread still running
+        if progress.wasCanceled():
+            thread.quit()
+            thread.wait(1000)
+            return (True, text)  # Skip spell check, proceed with send
+
+        thread.wait(5000)  # Wait up to 5 seconds
+
+        if error_occurred:
+            logger.warning("Spell check error", error=error_occurred)
+            return (True, text)  # Skip on error
+
+        if not errors:
+            return (True, text)  # No errors found
+
+        # Show spell check dialog with found errors
         dialog = SpellCheckDialog(text, parent)
+        dialog._errors = errors
+        dialog._current_index = 0
+        dialog._show_current_error()
+
         result = dialog.exec()
         return (result == QDialog.DialogCode.Accepted, dialog.get_corrected_text())

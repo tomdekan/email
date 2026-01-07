@@ -482,25 +482,45 @@ class ComposeWindow(QMainWindow):
                 self.subject_field.setFocus()
                 return
 
-        # Run spell check
+        # Run spell check (with option to skip)
         text = self.editor.toPlainText()
         if text.strip():
             try:
-                from picomail.ui.dialogs.spell_dialog import SpellCheckDialog
-                accepted, corrected_text = SpellCheckDialog.check_and_correct(text, self)
-                if not accepted:
-                    # User cancelled spell check
-                    return
-                # Update editor with corrected text
-                if corrected_text != text:
-                    self.editor.setPlainText(corrected_text)
+                from picomail.ui.dialogs.spell_dialog import SpellChecker, SpellCheckDialog
+
+                # Quick check if spell checker is available
+                checker = SpellChecker()
+                if not checker.is_available:
+                    # Spell check not available, ask to continue
+                    result = QMessageBox.question(
+                        self,
+                        "Spell Check Unavailable",
+                        "Spell check is not available on this system. Send anyway?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    )
+                    if result != QMessageBox.StandardButton.Yes:
+                        return
+                else:
+                    # Check for errors first
+                    errors = checker.check_text(text)
+                    if errors:
+                        # Show spell check dialog
+                        accepted, corrected_text = SpellCheckDialog.check_and_correct(text, self)
+                        if not accepted:
+                            # User cancelled spell check
+                            return
+                        # Update editor with corrected text
+                        if corrected_text != text:
+                            self.editor.setPlainText(corrected_text)
+                    # If no errors, proceed without dialog
+
             except Exception as e:
-                # If spell check fails (e.g., no AppKit), ask if they want to continue
-                logger.warning("Spell check unavailable", error=str(e))
+                # If spell check fails, ask if they want to continue
+                logger.warning("Spell check error", error=str(e))
                 result = QMessageBox.question(
                     self,
-                    "Spell Check Unavailable",
-                    "Spell check is not available. Send anyway?",
+                    "Spell Check Error",
+                    f"Spell check encountered an error: {e}\n\nSend anyway?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 )
                 if result != QMessageBox.StandardButton.Yes:

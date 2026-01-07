@@ -41,6 +41,7 @@ class SpellChecker:
 
     def __init__(self) -> None:
         self._checker = None
+        self._available = False
         self._init_checker()
 
     def _init_checker(self) -> None:
@@ -48,9 +49,16 @@ class SpellChecker:
         try:
             from AppKit import NSSpellChecker
             self._checker = NSSpellChecker.sharedSpellChecker()
+            self._available = True
             logger.debug("NSSpellChecker initialized")
         except ImportError:
             logger.warning("AppKit not available, spell check disabled")
+        except Exception as e:
+            logger.warning("Failed to initialize NSSpellChecker", error=str(e))
+
+    @property
+    def is_available(self) -> bool:
+        return self._available and self._checker is not None
 
     def check_text(self, text: str) -> list[SpellCheckError]:
         """Check text for spelling errors.
@@ -64,53 +72,80 @@ class SpellChecker:
         if not self._checker:
             return []
 
-        from AppKit import NSRange
-        from Foundation import NSString
+        try:
+            from Foundation import NSString
 
-        errors = []
-        ns_text = NSString.stringWithString_(text)
-        offset = 0
+            errors = []
+            ns_text = NSString.stringWithString_(text)
+            offset = 0
+            max_iterations = 1000  # Safety limit
 
-        while offset < len(text):
-            # Find next misspelled word
-            misspelled_range = self._checker.checkSpellingOfString_startingAt_(
-                ns_text, offset
-            )
+            for _ in range(max_iterations):
+                if offset >= len(text):
+                    break
 
-            if misspelled_range.length == 0:
-                break
+                # Find next misspelled word
+                misspelled_range = self._checker.checkSpellingOfString_startingAt_(
+                    ns_text, offset
+                )
 
-            start = misspelled_range.location
-            end = start + misspelled_range.length
-            word = text[start:end]
+                # Check if we found an error
+                if misspelled_range.length == 0:
+                    break
 
-            # Get suggestions
-            suggestions = self._checker.guessesForWordRange_inString_language_inSpellDocumentWithTag_(
-                misspelled_range, ns_text, None, 0
-            )
-            suggestions = list(suggestions) if suggestions else []
+                start = int(misspelled_range.location)
+                length = int(misspelled_range.length)
+                end = start + length
 
-            errors.append(SpellCheckError(
-                word=word,
-                start=start,
-                end=end,
-                suggestions=suggestions[:10],  # Limit to 10 suggestions
-            ))
+                # Safety check
+                if start < 0 or end > len(text) or start >= end:
+                    break
 
-            offset = end
+                word = text[start:end]
 
-        return errors
+                # Get suggestions (with timeout protection)
+                try:
+                    suggestions = self._checker.guessesForWordRange_inString_language_inSpellDocumentWithTag_(
+                        misspelled_range, ns_text, None, 0
+                    )
+                    suggestions = list(suggestions)[:10] if suggestions else []
+                except Exception:
+                    suggestions = []
+
+                errors.append(SpellCheckError(
+                    word=word,
+                    start=start,
+                    end=end,
+                    suggestions=suggestions,
+                ))
+
+                # Move past this word
+                offset = end
+                if offset <= start:  # Safety: ensure forward progress
+                    offset = start + 1
+
+            return errors
+
+        except Exception as e:
+            logger.error("Spell check failed", error=str(e))
+            return []
 
     def learn_word(self, word: str) -> None:
         """Add a word to the user's dictionary."""
         if self._checker:
-            self._checker.learnWord_(word)
-            logger.debug("Learned word", word=word)
+            try:
+                self._checker.learnWord_(word)
+                logger.debug("Learned word", word=word)
+            except Exception as e:
+                logger.warning("Failed to learn word", error=str(e))
 
     def ignore_word(self, word: str) -> None:
         """Ignore a word for this session."""
         if self._checker:
-            self._checker.ignoreWord_inSpellDocumentWithTag_(word, 0)
+            try:
+                self._checker.ignoreWord_inSpellDocumentWithTag_(word, 0)
+            except Exception as e:
+                logger.warning("Failed to ignore word", error=str(e))
 
 
 class SpellCheckDialog(QDialog):

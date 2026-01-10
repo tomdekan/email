@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
+from PySide6.QtCore import Qt, QSettings, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -33,10 +34,22 @@ from picomail.core.sync import SyncEngine, SyncProgress, SyncStatus
 from picomail.ui.widgets.folder_tree import FolderTree
 from picomail.ui.widgets.message_list import EmptyStateType, MessageList
 from picomail.ui.widgets.message_view import MessageView
+from picomail.ui.widgets.toast import ToastManager, ToastType
 from picomail.utils.async_helper import run_async
 
 if TYPE_CHECKING:
     from picomail.core.models import Account, Folder, Message
+
+
+@dataclass
+class PendingUndo:
+    """Stores data for an undoable action."""
+
+    action: str  # "archive" or "delete"
+    message_id: str
+    original_folder_id: str
+    target_folder_id: str
+    message_subject: str  # For display
 
 
 class MainWindow(QMainWindow):
@@ -56,6 +69,13 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
 
+        # Initialize state variables first (before any signals fire)
+        self._pending_send: dict | None = None
+        self._send_timer: QTimer | None = None
+        self._send_countdown = 0
+        self._in_search_mode = False
+        self._pending_undo: PendingUndo | None = None
+
         # Initialize storage
         self._init_storage()
 
@@ -71,6 +91,9 @@ class MainWindow(QMainWindow):
         self._create_central_widget()
         self._create_status_bar()
 
+        # Toast notification manager (after UI is created)
+        self._toast_manager = ToastManager(self)
+
         # Connect signals
         self._connect_signals()
 
@@ -80,17 +103,12 @@ class MainWindow(QMainWindow):
         # Set up vim-style keybindings
         self._setup_keybindings()
 
+        # Restore window state from previous session
+        self._restore_window_state()
+
         # Start sync engine after window is ready
         # Delay sync start to ensure UI is fully painted and responsive first
         QTimer.singleShot(1000, self._start_sync_engine)
-
-        # Pending send state
-        self._pending_send: dict | None = None
-        self._send_timer: QTimer | None = None
-        self._send_countdown = 0
-
-        # Search state
-        self._in_search_mode = False
 
     def _init_storage(self) -> None:
         """Initialize database and maildir storage."""
@@ -181,6 +199,12 @@ class MainWindow(QMainWindow):
         # Help menu
         help_menu = menu_bar.addMenu("Help")
 
+        shortcuts_action = help_menu.addAction("Keyboard Shortcuts")
+        shortcuts_action.setShortcut(QKeySequence("?"))
+        shortcuts_action.triggered.connect(self._show_shortcuts_help)
+
+        help_menu.addSeparator()
+
         open_db_action = help_menu.addAction("Open Database in TablePlus")
         open_db_action.triggered.connect(self._open_database_in_tableplus)
 
@@ -192,6 +216,13 @@ class MainWindow(QMainWindow):
         from picomail.ui.dialogs.languagetool_settings import LanguageToolSettingsDialog
 
         dialog = LanguageToolSettingsDialog(self)
+        dialog.exec()
+
+    def _show_shortcuts_help(self) -> None:
+        """Show keyboard shortcuts help dialog."""
+        from picomail.ui.dialogs.shortcuts_help import ShortcutsHelpDialog
+
+        dialog = ShortcutsHelpDialog(self)
         dialog.exec()
 
     def _rebuild_index_from_maildir(self) -> None:
@@ -465,16 +496,8 @@ class MainWindow(QMainWindow):
             self.message_selected.emit(None)
             return
 
-        # Show loading state if body needs to be loaded
-        needs_body = message.maildir_path and not message.body_html and not message.body_text
-        if needs_body:
-            self.message_view.show_loading()
-            # Process events to show loading state before blocking parse
-            from PySide6.QtWidgets import QApplication
-            QApplication.processEvents()
-
         # Load body from Maildir if needed
-        if needs_body:
+        if message.maildir_path and not message.body_html and not message.body_text:
             parsed = self.maildir.parse_message(message.maildir_path)
             if parsed:
                 message.body_text = self.maildir.extract_body_text(parsed)
@@ -669,7 +692,7 @@ class MainWindow(QMainWindow):
         if not message:
             return
 
-        run_async(self._move_message_to_folder(message, "archive"))
+        run_async(self._move_message_to_folder(message, "archive", show_toast=True))
 
     @Slot()
     def _on_delete(self) -> None:
@@ -678,14 +701,17 @@ class MainWindow(QMainWindow):
         if not message:
             return
 
-        run_async(self._move_message_to_folder(message, "trash"))
+        run_async(self._move_message_to_folder(message, "trash", show_toast=True))
 
-    async def _move_message_to_folder(self, message: Message, target_type: str) -> None:
+    async def _move_message_to_folder(
+        self, message: Message, target_type: str, show_toast: bool = False
+    ) -> None:
         """Move a message to archive or trash folder.
 
         Args:
             message: Message to move
             target_type: "archive" or "trash"
+            show_toast: Whether to show a toast notification with undo option
         """
         try:
             account = self.db.get_account(message.account_id)
@@ -704,6 +730,15 @@ class MainWindow(QMainWindow):
             if not target_folder:
                 self.sync_label.setText(f"No {target_type} folder found")
                 return
+
+            # Store undo data before making changes
+            undo_data = PendingUndo(
+                action=target_type,
+                message_id=message.id,
+                original_folder_id=source_folder.id,
+                target_folder_id=target_folder.id,
+                message_subject=message.subject or "(no subject)",
+            )
 
             # Get backend and move on server
             backend = await self.sync_engine.get_backend(account)
@@ -732,11 +767,23 @@ class MainWindow(QMainWindow):
             self.message_view.set_message(None)
 
             action = "Archived" if target_type == "archive" else "Deleted"
-            self.sync_label.setText(f"{action} message")
             self._update_unread_count()
 
+            # Show toast with undo option
+            if show_toast:
+                self._pending_undo = undo_data
+                self._toast_manager.show_undo(
+                    f"{action} message",
+                    self._undo_last_action,
+                )
+            else:
+                self.sync_label.setText(f"{action} message")
+
         except Exception as e:
-            self.sync_label.setText(f"Move failed: {e}")
+            if show_toast:
+                self._toast_manager.show_error(f"Move failed: {e}")
+            else:
+                self.sync_label.setText(f"Move failed: {e}")
 
     def _on_show_in_finder(self, message: Message) -> None:
         """Open Finder and reveal the message file."""
@@ -1026,8 +1073,99 @@ class MainWindow(QMainWindow):
         # Re-select inbox to show messages
         self.folder_tree.select_unified_inbox()
 
+    # -------------------- Undo Actions --------------------
+
+    def _undo_last_action(self) -> None:
+        """Undo the last archive/delete action."""
+        if not self._pending_undo:
+            return
+
+        undo = self._pending_undo
+        self._pending_undo = None
+
+        # Trigger a sync to fetch the message back from its new location
+        # This is simpler than trying to reverse the server move
+        self._toast_manager.show_info("Undoing... syncing to restore message")
+
+        async def do_undo():
+            try:
+                # Get the folders involved
+                original_folder = self.db.get_folder(undo.original_folder_id)
+                target_folder = self.db.get_folder(undo.target_folder_id)
+
+                if not original_folder or not target_folder:
+                    self._toast_manager.show_error("Could not restore: folder not found")
+                    return
+
+                account = self.db.get_account(original_folder.account_id)
+                if not account:
+                    self._toast_manager.show_error("Could not restore: account not found")
+                    return
+
+                # Get backend and move message back
+                backend = await self.sync_engine.get_backend(account)
+
+                # We need to find the message in the target folder by syncing first
+                # Since the local message was deleted, we sync to get it back
+                await self.sync_engine.sync_folder(account, target_folder)
+
+                # Now find the message in the target folder (most recent with matching subject)
+                messages = self.db.get_messages_for_folder(target_folder.id)
+                restored_msg = None
+                for msg in messages:
+                    if msg.subject == undo.message_subject:
+                        restored_msg = msg
+                        break
+
+                if restored_msg:
+                    # Move it back to original folder
+                    await backend.move_message(
+                        restored_msg.remote_uid,
+                        target_folder.remote_name,
+                        original_folder.remote_name,
+                    )
+                    # Sync to update local state
+                    await self.sync_engine.sync_folder(account, original_folder)
+                    self._refresh_current_folder()
+                    self._toast_manager.show_success("Message restored")
+                else:
+                    self._toast_manager.show_warning("Could not find message to restore")
+
+            except Exception as e:
+                self._toast_manager.show_error(f"Undo failed: {e}")
+
+        run_async(do_undo())
+
+    # -------------------- Window State Persistence --------------------
+
+    def _save_window_state(self) -> None:
+        """Save window geometry and splitter state."""
+        settings = QSettings("PicoMail", "MainWindow")
+        settings.setValue("geometry", self.saveGeometry())
+        settings.setValue("windowState", self.saveState())
+        settings.setValue("splitter", self.splitter.saveState())
+
+    def _restore_window_state(self) -> None:
+        """Restore window geometry and splitter state."""
+        settings = QSettings("PicoMail", "MainWindow")
+
+        geometry = settings.value("geometry")
+        if geometry:
+            self.restoreGeometry(geometry)
+
+        window_state = settings.value("windowState")
+        if window_state:
+            self.restoreState(window_state)
+
+        splitter_state = settings.value("splitter")
+        if splitter_state:
+            self.splitter.restoreState(splitter_state)
+
     def closeEvent(self, event) -> None:
         """Handle window close."""
+        # Save window state
+        self._save_window_state()
+
         # Stop sync engine
         run_async(self.sync_engine.stop())
 

@@ -22,7 +22,19 @@ from PySide6.QtGui import (
     QTextCursor,
     QTextDocument,
 )
-from PySide6.QtWidgets import QPlainTextEdit, QWidget, QToolTip, QMenu, QTextEdit
+from PySide6.QtWidgets import (
+    QPlainTextEdit,
+    QWidget,
+    QMenu,
+    QTextEdit,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QFrame,
+    QSizePolicy,
+    QApplication,
+)
 
 from picomail.utils.async_helper import run_async
 
@@ -197,7 +209,7 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         # Code
         self.code_format = QTextCharFormat()
         self.code_format.setForeground(QColor("#CE9178"))
-        self.code_format.setFontFamily("SF Mono, Menlo, Monaco, monospace")
+        self.code_format.setFontFamily("Menlo")
 
         # Link
         self.link_format = QTextCharFormat()
@@ -243,12 +255,227 @@ class MarkdownHighlighter(QSyntaxHighlighter):
                 self.setFormat(match.start(), match.end() - match.start(), fmt)
 
 
+class ErrorPopup(QFrame):
+    """Popup widget for displaying LanguageTool error details.
+
+    Shows the error message, category, and clickable suggestion buttons,
+    similar to LanguageTool's native popup UI.
+    """
+
+    # Signals
+    replacement_selected = Signal(object, str)  # (error, replacement)
+    ignore_selected = Signal(object)  # error
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+
+        # Make it a popup window
+        self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+
+        self._error: LanguageToolError | None = None
+        self._setup_ui()
+
+    def _setup_ui(self) -> None:
+        """Set up the popup UI."""
+        self.setStyleSheet("""
+            ErrorPopup {
+                background-color: #2d2d2d;
+                border: 1px solid #555;
+                border-radius: 8px;
+            }
+            QLabel {
+                color: #ffffff;
+            }
+            QPushButton {
+                border: none;
+                border-radius: 4px;
+                padding: 6px 12px;
+                font-size: 13px;
+                min-width: 60px;
+            }
+            QPushButton#suggestion {
+                background-color: #4a7dbd;
+                color: white;
+            }
+            QPushButton#suggestion:hover {
+                background-color: #5a8dcd;
+            }
+            QPushButton#ignore {
+                background-color: #444;
+                color: #ccc;
+            }
+            QPushButton#ignore:hover {
+                background-color: #555;
+            }
+            QPushButton#close {
+                background-color: transparent;
+                color: #888;
+                font-size: 16px;
+                min-width: 24px;
+                padding: 2px;
+            }
+            QPushButton#close:hover {
+                color: #fff;
+            }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setSpacing(8)
+
+        # Header row with category and close button
+        header = QHBoxLayout()
+        header.setSpacing(8)
+
+        self.category_label = QLabel("Style")
+        self.category_label.setStyleSheet("color: #888; font-size: 12px;")
+        header.addWidget(self.category_label)
+
+        header.addStretch()
+
+        close_btn = QPushButton("×")
+        close_btn.setObjectName("close")
+        close_btn.setFixedSize(24, 24)
+        close_btn.clicked.connect(self.hide)
+        header.addWidget(close_btn)
+
+        layout.addLayout(header)
+
+        # Message
+        self.message_label = QLabel()
+        self.message_label.setWordWrap(True)
+        self.message_label.setStyleSheet("font-size: 13px; line-height: 1.4;")
+        self.message_label.setMaximumWidth(350)
+        layout.addWidget(self.message_label)
+
+        # Suggestions container
+        self.suggestions_widget = QWidget()
+        self.suggestions_layout = QHBoxLayout(self.suggestions_widget)
+        self.suggestions_layout.setContentsMargins(0, 4, 0, 0)
+        self.suggestions_layout.setSpacing(6)
+        layout.addWidget(self.suggestions_widget)
+
+        # Flow layout for wrapping suggestions
+        self.suggestions_flow = QWidget()
+        self.suggestions_flow_layout = QVBoxLayout(self.suggestions_flow)
+        self.suggestions_flow_layout.setContentsMargins(0, 0, 0, 0)
+        self.suggestions_flow_layout.setSpacing(6)
+        layout.addWidget(self.suggestions_flow)
+
+        self.setMinimumWidth(200)
+        self.setMaximumWidth(400)
+
+    def show_error(self, error: LanguageToolError, global_pos: QPoint) -> None:
+        """Show the popup for a specific error.
+
+        Args:
+            error: The LanguageTool error to display
+            global_pos: Global screen position to show popup at
+        """
+        self._error = error
+
+        # Set category
+        category = error.rule_category.replace("_", " ").title()
+        if error.is_spelling:
+            category = "Spelling"
+        self.category_label.setText(category)
+
+        # Set message
+        self.message_label.setText(error.message)
+
+        # Clear old suggestions
+        self._clear_suggestions()
+
+        # Add suggestion buttons (in rows to wrap)
+        suggestions = error.replacements[:6]  # Limit to 6 suggestions
+        if suggestions:
+            row_layout = QHBoxLayout()
+            row_layout.setSpacing(6)
+
+            for i, suggestion in enumerate(suggestions):
+                btn = QPushButton(suggestion)
+                btn.setObjectName("suggestion")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda checked, s=suggestion: self._on_suggestion_clicked(s))
+                row_layout.addWidget(btn)
+
+                # Start new row after 3 buttons
+                if (i + 1) % 3 == 0 and i < len(suggestions) - 1:
+                    row_layout.addStretch()
+                    self.suggestions_flow_layout.addLayout(row_layout)
+                    row_layout = QHBoxLayout()
+                    row_layout.setSpacing(6)
+
+            # Add ignore button to last row
+            ignore_btn = QPushButton("Ignore")
+            ignore_btn.setObjectName("ignore")
+            ignore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            ignore_btn.clicked.connect(self._on_ignore_clicked)
+            row_layout.addWidget(ignore_btn)
+            row_layout.addStretch()
+            self.suggestions_flow_layout.addLayout(row_layout)
+        else:
+            # Just ignore button if no suggestions
+            row_layout = QHBoxLayout()
+            ignore_btn = QPushButton("Ignore")
+            ignore_btn.setObjectName("ignore")
+            ignore_btn.clicked.connect(self._on_ignore_clicked)
+            row_layout.addWidget(ignore_btn)
+            row_layout.addStretch()
+            self.suggestions_flow_layout.addLayout(row_layout)
+
+        # Adjust size and position
+        self.adjustSize()
+
+        # Position popup below the click point, adjust if off screen
+        screen = self.screen().geometry() if self.screen() else None
+        popup_rect = self.geometry()
+        popup_rect.moveTopLeft(global_pos + QPoint(0, 5))
+
+        if screen:
+            # Keep popup on screen
+            if popup_rect.right() > screen.right():
+                popup_rect.moveRight(screen.right() - 10)
+            if popup_rect.bottom() > screen.bottom():
+                popup_rect.moveBottom(global_pos.y() - 5)
+
+        self.move(popup_rect.topLeft())
+        self.show()
+        self.raise_()
+
+    def _clear_suggestions(self) -> None:
+        """Clear all suggestion buttons."""
+        while self.suggestions_flow_layout.count():
+            item = self.suggestions_flow_layout.takeAt(0)
+            if item.layout():
+                while item.layout().count():
+                    child = item.layout().takeAt(0)
+                    if child.widget():
+                        child.widget().deleteLater()
+
+    def _on_suggestion_clicked(self, suggestion: str) -> None:
+        """Handle suggestion button click."""
+        if self._error:
+            self.replacement_selected.emit(self._error, suggestion)
+        self.hide()
+
+    def _on_ignore_clicked(self) -> None:
+        """Handle ignore button click."""
+        if self._error:
+            self.ignore_selected.emit(self._error)
+        self.hide()
+
+
 class ErrorGutter(QWidget):
     """Gutter widget showing error indicators for each line.
 
     Displays colored markers in the left margin for lines containing
     spelling or grammar errors, similar to IDE error gutters.
     """
+
+    # Signal emitted when a line indicator is clicked
+    line_clicked = Signal(int, QPoint)  # line_number, global_pos
 
     # Gutter width in pixels
     GUTTER_WIDTH = 4
@@ -257,6 +484,7 @@ class ErrorGutter(QWidget):
         super().__init__(editor)
         self._editor = editor
         self._error_lines: dict[int, str] = {}  # line_num -> error_type ("spelling" or "grammar")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_error_lines(self, error_lines: dict[int, str]) -> None:
         """Set which lines have errors.
@@ -266,6 +494,32 @@ class ErrorGutter(QWidget):
         """
         self._error_lines = error_lines
         self.update()
+
+    def mousePressEvent(self, event) -> None:
+        """Handle click on gutter to show error popup."""
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+
+        # Find which line was clicked
+        block = self._editor.firstVisibleBlock()
+        block_number = block.blockNumber()
+        top = int(self._editor.blockBoundingGeometry(block).translated(
+            self._editor.contentOffset()).top())
+        bottom = top + int(self._editor.blockBoundingRect(block).height())
+
+        y = event.pos().y()
+
+        while block.isValid():
+            if top <= y < bottom:
+                # Found the clicked line
+                if block_number in self._error_lines:
+                    self.line_clicked.emit(block_number, event.globalPos())
+                return
+
+            block = block.next()
+            top = bottom
+            bottom = top + int(self._editor.blockBoundingRect(block).height())
+            block_number += 1
 
     def sizeHint(self) -> QSize:
         return QSize(self.GUTTER_WIDTH, 0)
@@ -331,8 +585,8 @@ class MarkdownEditor(QPlainTextEdit):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
 
-        # Set up font
-        font = QFont("SF Mono, Menlo, Monaco, Consolas", 13)
+        # Set up font (Menlo is always available on macOS)
+        font = QFont("Menlo", 13)
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.setFont(font)
 
@@ -364,14 +618,20 @@ class MarkdownEditor(QPlainTextEdit):
 
         # Error gutter (IDE-style line indicators)
         self._error_gutter = ErrorGutter(self)
+        self._error_gutter.line_clicked.connect(self._on_gutter_line_clicked)
         self._update_gutter_geometry()
+
+        # Error popup (click to show)
+        self._error_popup = ErrorPopup()
+        self._error_popup.replacement_selected.connect(self._apply_replacement)
+        self._error_popup.ignore_selected.connect(self._ignore_error)
 
         # Connect signals
         self.textChanged.connect(self._on_text_changed)
         self.blockCountChanged.connect(self._update_gutter_geometry)
         self.updateRequest.connect(self._update_gutter)
 
-        # Enable mouse tracking for tooltips
+        # Enable mouse tracking for cursor changes on errors
         self.setMouseTracking(True)
 
         # Set up context menu
@@ -577,10 +837,11 @@ class MarkdownEditor(QPlainTextEdit):
         return self._get_error_at_position(cursor.position())
 
     def mouseMoveEvent(self, event) -> None:
-        """Show tooltip for errors on hover."""
+        """Change cursor to pointing hand when hovering over errors."""
         super().mouseMoveEvent(event)
 
         if not self._lt_enabled or not self._lt_errors:
+            self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
             return
 
         # Get position under mouse
@@ -589,15 +850,35 @@ class MarkdownEditor(QPlainTextEdit):
 
         error = self._get_error_at_position(pos)
         if error:
-            # Build tooltip text
-            tooltip = error.message
-            if error.replacements:
-                suggestions = ", ".join(error.replacements[:5])
-                tooltip += f"\n\nSuggestions: {suggestions}"
-
-            QToolTip.showText(event.globalPos(), tooltip, self)
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         else:
-            QToolTip.hideText()
+            self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
+
+    def mousePressEvent(self, event) -> None:
+        """Handle click to show error popup."""
+        if event.button() == Qt.MouseButton.LeftButton and self._lt_enabled and self._lt_errors:
+            # Check if clicking on an error
+            cursor = self.cursorForPosition(event.pos())
+            pos = cursor.position()
+            error = self._get_error_at_position(pos)
+
+            if error:
+                # Show error popup at click position
+                self._error_popup.show_error(error, event.globalPos())
+                return
+
+        # Default behavior for other clicks
+        super().mousePressEvent(event)
+
+    def _on_gutter_line_clicked(self, line_number: int, global_pos: QPoint) -> None:
+        """Handle click on gutter line indicator to show first error on that line."""
+        # Find the first error on this line
+        for error in self._lt_errors:
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(error.offset)
+            if cursor.block().blockNumber() == line_number:
+                self._error_popup.show_error(error, global_pos)
+                return
 
     def _show_context_menu(self, pos: QPoint) -> None:
         """Show context menu with spelling suggestions."""

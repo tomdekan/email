@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -21,6 +22,20 @@ from PySide6.QtWidgets import (
 
 if TYPE_CHECKING:
     from picomail.core.models import Message
+
+
+def _normalize_datetime(dt: datetime | None) -> float:
+    """Convert datetime to timestamp for safe comparison.
+
+    Handles both timezone-aware and timezone-naive datetimes.
+    Returns 0.0 for None values (sorts to end when reversed).
+    """
+    if dt is None:
+        return 0.0
+    # If naive, assume UTC
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 class EmptyStateType(Enum):
@@ -46,11 +61,11 @@ class MessageList(QWidget):
     - j/k: Move selection down/up
     - J/K: Move and mark read
     - o/Enter: Open message
-    - d: Delete
-    - e: Archive
+    - a/e: Archive
+    - d/Backspace: Delete
     - s: Star/flag
     - r: Reply
-    - a: Reply all
+    - R (Shift+r): Reply all
     - f: Forward
     - c: Compose
     - /: Focus search
@@ -80,12 +95,12 @@ class MessageList(QWidget):
     COL_SUBJECT = 2
     COL_DATE = 3
 
-    # Sort keys for columns
+    # Sort keys for columns (using normalized datetimes for safe comparison)
     SORT_KEYS = {
-        COL_FLAG: lambda m: (not m.is_flagged, m.date_received or m.date_sent or m.created_at),
-        COL_FROM: lambda m: (m.get_display_from().lower(), m.date_received or m.date_sent or m.created_at),
-        COL_SUBJECT: lambda m: ((m.subject or "").lower(), m.date_received or m.date_sent or m.created_at),
-        COL_DATE: lambda m: m.date_received or m.date_sent or m.created_at,
+        COL_FLAG: lambda m: (not m.is_flagged, _normalize_datetime(m.date_received or m.date_sent or m.created_at)),
+        COL_FROM: lambda m: (m.get_display_from().lower(), _normalize_datetime(m.date_received or m.date_sent or m.created_at)),
+        COL_SUBJECT: lambda m: ((m.subject or "").lower(), _normalize_datetime(m.date_received or m.date_sent or m.created_at)),
+        COL_DATE: lambda m: _normalize_datetime(m.date_received or m.date_sent or m.created_at),
     }
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -115,6 +130,7 @@ class MessageList(QWidget):
         # Configure table appearance
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)  # Disable editing
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
@@ -131,6 +147,9 @@ class MessageList(QWidget):
         header.setSortIndicatorShown(True)
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self._on_header_clicked)
+
+        # Show initial sort indicator (Date, descending)
+        header.setSortIndicator(self.COL_DATE, Qt.SortOrder.DescendingOrder)
 
         # Set column widths
         self.table.setColumnWidth(self.COL_FLAG, 30)
@@ -173,6 +192,16 @@ class MessageList(QWidget):
         """Connect widget signals."""
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.itemDoubleClicked.connect(self._on_double_clicked)
+        # Install event filter to capture key events from the table
+        self.table.installEventFilter(self)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        """Filter events from the table widget to handle keyboard shortcuts."""
+        if obj is self.table and event.type() == QEvent.Type.KeyPress:
+            # Forward key events to our keyPressEvent handler
+            self.keyPressEvent(event)  # type: ignore[arg-type]
+            return True  # Event handled
+        return super().eventFilter(obj, event)
 
     def _on_header_clicked(self, column: int) -> None:
         """Handle column header click for sorting."""
@@ -266,15 +295,15 @@ class MessageList(QWidget):
                 self.message_double_clicked.emit(message)
             return
 
-        # d - Delete
-        elif key == Qt.Key.Key_D and not modifiers:
+        # d/Backspace - Delete
+        elif key in (Qt.Key.Key_D, Qt.Key.Key_Backspace) and not modifiers:
             message = self.get_selected_message()
             if message:
                 self.delete_requested.emit(message)
             return
 
-        # e - Archive
-        elif key == Qt.Key.Key_E and not modifiers:
+        # a/e - Archive
+        elif key in (Qt.Key.Key_A, Qt.Key.Key_E) and not modifiers:
             message = self.get_selected_message()
             if message:
                 self.archive_requested.emit(message)
@@ -285,18 +314,18 @@ class MessageList(QWidget):
             self._toggle_flag()
             return
 
+        # Shift+R - Reply all (check before plain r)
+        elif key == Qt.Key.Key_R and modifiers & Qt.KeyboardModifier.ShiftModifier:
+            message = self.get_selected_message()
+            if message:
+                self.reply_all_requested.emit(message)
+            return
+
         # r - Reply
         elif key == Qt.Key.Key_R and not modifiers:
             message = self.get_selected_message()
             if message:
                 self.reply_requested.emit(message)
-            return
-
-        # a - Reply all
-        elif key == Qt.Key.Key_A and not modifiers:
-            message = self.get_selected_message()
-            if message:
-                self.reply_all_requested.emit(message)
             return
 
         # f - Forward

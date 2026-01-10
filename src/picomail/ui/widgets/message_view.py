@@ -4,17 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import (
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QScrollArea,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 if TYPE_CHECKING:
     from picomail.core.models import Message
@@ -49,9 +41,7 @@ class MessageHeader(QWidget):
         from_label.setStyleSheet("color: gray;")
         from_layout.addWidget(from_label)
         self.from_value = QLabel()
-        self.from_value.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
+        self.from_value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         from_layout.addWidget(self.from_value)
         from_layout.addStretch()
         layout.addLayout(from_layout)
@@ -63,9 +53,7 @@ class MessageHeader(QWidget):
         to_label.setStyleSheet("color: gray;")
         to_layout.addWidget(to_label)
         self.to_value = QLabel()
-        self.to_value.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
+        self.to_value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.to_value.setWordWrap(True)
         to_layout.addWidget(self.to_value, 1)
         layout.addLayout(to_layout)
@@ -144,7 +132,9 @@ class MessageBody(QWidget):
         elif text:
             # Convert plain text to HTML
             escaped = self._escape_html(text)
-            html_content = f"<pre style='white-space: pre-wrap; font-family: system-ui;'>{escaped}</pre>"
+            html_content = (
+                f"<pre style='white-space: pre-wrap; font-family: system-ui;'>{escaped}</pre>"
+            )
             styled_html = self._wrap_html(html_content)
             self.web_view.setHtml(styled_html)
         else:
@@ -235,9 +225,7 @@ class MessageView(QWidget):
 
         # Body
         self.body = MessageBody()
-        self.body.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-        )
+        self.body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout.addWidget(self.body)
 
         # Loading state

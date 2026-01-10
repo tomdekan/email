@@ -465,3 +465,92 @@ class TestAccountDbRoundTrip:
         assert restored.imap_config.host == "imap.example.com"
         assert restored.imap_config.smtp_host == "smtp.example.com"
 
+
+class TestThreadDbRoundTrip:
+    """Tests for Thread serialization to/from database."""
+
+    def test_roundtrip_preserves_data(self) -> None:
+        original = Thread(
+            id="thread-123",
+            account_id="acc-1",
+            subject_normalized="Test Subject",
+            message_count=5,
+            unread_count=2,
+            latest_date=datetime(2024, 1, 15, 10, 30),
+            latest_snippet="This is a preview...",
+            participants_json='[{"email": "a@example.com", "name": "Alice"}]',
+            started_by="starter@example.com",
+            started_at=datetime(2024, 1, 10, 8, 0),
+        )
+
+        db_dict = original.to_db_dict()
+        restored = Thread.from_db_row(db_dict)
+
+        assert restored.id == original.id
+        assert restored.account_id == original.account_id
+        assert restored.subject_normalized == original.subject_normalized
+        assert restored.message_count == original.message_count
+        assert restored.unread_count == original.unread_count
+        assert restored.latest_date == original.latest_date
+        assert restored.latest_snippet == original.latest_snippet
+        assert restored.started_by == original.started_by
+        assert restored.started_at == original.started_at
+
+
+class TestThreadParticipants:
+    """Tests for Thread participants property."""
+
+    @pytest.fixture(autouse=True)
+    def rebuild_thread_model(self) -> None:
+        """Rebuild Thread model to resolve forward references."""
+        Thread.model_rebuild(_types_namespace={"Message": Message, "Address": Address})
+
+    def test_get_participants_parses_json(self) -> None:
+        thread = Thread(
+            account_id="acc-1",
+            participants_json='[{"email": "a@example.com", "name": "Alice"}]',
+        )
+        assert thread.participants == [{"email": "a@example.com", "name": "Alice"}]
+
+    def test_get_participants_handles_invalid_json(self) -> None:
+        thread = Thread(account_id="acc-1", participants_json="invalid")
+        assert thread.participants == []
+
+    def test_set_participants_serializes_addresses(self) -> None:
+        thread = Thread(account_id="acc-1")
+        thread.participants = [
+            Address(email="a@example.com", name="Alice"),
+            Address(email="b@example.com"),
+        ]
+        assert '"email": "a@example.com"' in thread.participants_json
+        assert '"name": "Alice"' in thread.participants_json
+        assert '"email": "b@example.com"' in thread.participants_json
+
+
+class TestAttachmentDbRoundTrip:
+    """Tests for Attachment serialization to/from database."""
+
+    def test_roundtrip_preserves_data(self) -> None:
+        original = Attachment(
+            id="att-123",
+            message_id="msg-1",
+            filename="report.pdf",
+            content_type="application/pdf",
+            size_bytes=1024,
+            content_id="<img001@example.com>",
+            is_inline=True,
+            storage_path="/path/to/file",
+        )
+
+        db_dict = original.to_db_dict()
+        restored = Attachment.from_db_row(db_dict)
+
+        assert restored.id == original.id
+        assert restored.message_id == original.message_id
+        assert restored.filename == original.filename
+        assert restored.content_type == original.content_type
+        assert restored.size_bytes == original.size_bytes
+        assert restored.content_id == original.content_id
+        assert restored.is_inline == original.is_inline
+        assert restored.storage_path == original.storage_path
+

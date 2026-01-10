@@ -735,50 +735,66 @@ class MarkdownEditor(QPlainTextEdit):
     def _filter_quoted_errors(
         self, text: str, errors: list[LanguageToolError]
     ) -> list[LanguageToolError]:
-        """Filter out errors that occur in quoted text.
+        """Filter out errors that occur in quoted/replied text.
 
-        Quoted text is detected by lines starting with ">" (standard email quote format)
-        or lines that are part of forwarded message headers.
+        Excludes:
+        - Everything after an attribution line like "On January 10, 2026 at 14:34, X wrote:"
+        - Forwarded message blocks
+        - Lines starting with ">" (standard email quote format)
         """
         if not errors:
             return errors
 
-        # Build a set of character positions that are in quoted text
-        quoted_ranges: list[tuple[int, int]] = []
-        lines = text.split("\n")
-        pos = 0
+        # Find the start of quoted content (attribution line)
+        # Matches patterns like:
+        #   "On January 10, 2026 at 14:34, Name <email> wrote:"
+        #   "On 10 Jan 2026, at 14:22, Name wrote:"
+        #   "On Mon, Jan 10, 2026 at 2:34 PM Name wrote:"
+        attribution_pattern = re.compile(
+            r'^On\s+.+?\s+wrote:\s*$',
+            re.MULTILINE | re.IGNORECASE
+        )
 
-        in_forwarded_header = False
+        # Find forwarded message markers
+        forward_pattern = re.compile(
+            r'^-{5,}\s*(Forwarded message|Original Message)\s*-{0,}',
+            re.MULTILINE | re.IGNORECASE
+        )
 
-        for line in lines:
-            line_start = pos
-            line_end = pos + len(line)
+        # Find the earliest marker that starts quoted content
+        quoted_start = len(text)  # Default: nothing is quoted
 
-            # Detect quoted lines (start with ">")
-            is_quoted = line.lstrip().startswith(">")
+        # Check for attribution line
+        attr_match = attribution_pattern.search(text)
+        if attr_match:
+            quoted_start = min(quoted_start, attr_match.start())
 
-            # Detect forwarded message header block
-            if "---------- Forwarded message" in line or "-------- Original Message" in line:
-                in_forwarded_header = True
-            if in_forwarded_header and line.strip() == "":
-                in_forwarded_header = False
+        # Check for forwarded message marker
+        fwd_match = forward_pattern.search(text)
+        if fwd_match:
+            quoted_start = min(quoted_start, fwd_match.start())
 
-            # Also skip "On ... wrote:" lines
-            is_attribution = " wrote:" in line and line.strip().startswith("On ")
+        # Filter out errors that are in the quoted section (after attribution)
+        # or on lines starting with ">"
+        def is_excluded(error: LanguageToolError) -> bool:
+            # Everything after the attribution/forward line is excluded
+            if error.offset >= quoted_start:
+                return True
 
-            if is_quoted or in_forwarded_header or is_attribution:
-                quoted_ranges.append((line_start, line_end))
+            # Also exclude individual quoted lines (starting with ">")
+            # Find the line containing this error
+            line_start = text.rfind('\n', 0, error.offset) + 1
+            line_end = text.find('\n', error.offset)
+            if line_end == -1:
+                line_end = len(text)
+            line = text[line_start:line_end]
 
-            pos = line_end + 1  # +1 for the newline
+            if line.lstrip().startswith('>'):
+                return True
 
-        # Filter errors
-        def is_in_quoted(error: LanguageToolError) -> bool:
-            for start, end in quoted_ranges:
-                if start <= error.offset < end:
-                    return True
             return False
 
-        return [e for e in errors if not is_in_quoted(e)]
+        return [e for e in errors if not is_excluded(e)]
 
     def _update_lt_highlights(self) -> None:
         """Update the error highlighting using extraSelections.
@@ -789,8 +805,13 @@ class MarkdownEditor(QPlainTextEdit):
         """
         selections = []
         error_lines: dict[int, str] = {}  # line_num -> error_type
+        doc_length = len(self.toPlainText())
 
         for error in self._lt_errors:
+            # Skip errors that are now out of bounds (text changed since check)
+            if error.offset >= doc_length or error.end > doc_length:
+                continue
+
             # Word-level underline highlight
             selection = QTextEdit.ExtraSelection()
 

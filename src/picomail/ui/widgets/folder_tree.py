@@ -187,3 +187,12 @@ class FolderTree(QWidget):
             if item and not item.data(self.IS_UNIFIED_ROLE):
                 return item.data(self.FOLDER_ROLE)
         return None
+
+    def is_unified_inbox_selected(self) -> bool:
+        """Check if the Unified Inbox is selected."""
+        indexes = self.tree.selectedIndexes()
+        if indexes:
+            item = self.model.itemFromIndex(indexes[0])
+            if item and item.data(self.IS_UNIFIED_ROLE):
+                return True
+        return False

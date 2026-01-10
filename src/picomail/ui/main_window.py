@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QSettings, QTimer, Signal, Slot
+from PySide6.QtCore import QSettings, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -34,7 +34,7 @@ from picomail.core.sync import SyncEngine, SyncProgress, SyncStatus
 from picomail.ui.widgets.folder_tree import FolderTree
 from picomail.ui.widgets.message_list import EmptyStateType, MessageList
 from picomail.ui.widgets.message_view import MessageView
-from picomail.ui.widgets.toast import ToastManager, ToastType
+from picomail.ui.widgets.toast import ToastManager
 from picomail.utils.async_helper import run_async
 
 if TYPE_CHECKING:
@@ -268,11 +268,13 @@ class MainWindow(QMainWindow):
     def _open_database_in_tableplus(self) -> None:
         """Open the database in TablePlus."""
         import subprocess
+
         subprocess.run(["open", "-a", "TablePlus", str(self.db.db_path)])
 
     def _reveal_data_folder(self) -> None:
         """Reveal the data folder in Finder."""
         import subprocess
+
         subprocess.run(["open", "-R", str(self.db.db_path)])
 
     def _create_toolbar(self) -> None:
@@ -296,8 +298,10 @@ class MainWindow(QMainWindow):
 
         # Spacer to push search to the right
         spacer = QWidget()
-        spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding,
-                             spacer.sizePolicy().verticalPolicy().Preferred)
+        spacer.setSizePolicy(
+            spacer.sizePolicy().horizontalPolicy().Expanding,
+            spacer.sizePolicy().verticalPolicy().Preferred,
+        )
         toolbar.addWidget(spacer)
 
         # Search field
@@ -534,6 +538,7 @@ class MainWindow(QMainWindow):
             return
 
         from picomail.ui.compose import ComposeWindow
+
         self._compose_window = ComposeWindow(self.db, accounts, self)
         self._compose_window.message_sent.connect(self._on_message_sent)
         self._compose_window.message_queued.connect(self._on_message_queued)
@@ -574,6 +579,7 @@ class MainWindow(QMainWindow):
                 message.body_text = self.maildir.extract_body_text(parsed)
 
         from picomail.ui.compose import ComposeWindow
+
         self._compose_window = ComposeWindow(self.db, accounts, self)
         self._compose_window.set_reply(message, mode)
         self._compose_window.message_sent.connect(self._on_message_sent)
@@ -656,9 +662,11 @@ class MainWindow(QMainWindow):
 
             if account.backend_type == BackendType.IMAP:
                 from picomail.backends.imap_backend import IMAPBackend
+
                 backend = IMAPBackend(account)
 
                 from picomail.platform.keychain import CredentialManager
+
                 creds = CredentialManager(account.id)
                 password = creds.get_imap_password()
 
@@ -669,6 +677,7 @@ class MainWindow(QMainWindow):
 
             elif account.backend_type == BackendType.GMAIL:
                 from picomail.backends.gmail_backend import GmailBackend
+
                 backend = GmailBackend(account)
                 await backend.connect()
                 await backend.send_message(raw_message)
@@ -1139,14 +1148,25 @@ class MainWindow(QMainWindow):
     # -------------------- Window State Persistence --------------------
 
     def _save_window_state(self) -> None:
-        """Save window geometry and splitter state."""
+        """Save window geometry, splitter state, and selection."""
         settings = QSettings("PicoMail", "MainWindow")
         settings.setValue("geometry", self.saveGeometry())
         settings.setValue("windowState", self.saveState())
         settings.setValue("splitter", self.splitter.saveState())
 
+        # Save folder selection
+        if self.folder_tree.is_unified_inbox_selected():
+            settings.setValue("selectedFolder", "__unified__")
+        else:
+            folder = self.folder_tree.get_selected_folder()
+            settings.setValue("selectedFolder", folder.id if folder else "")
+
+        # Save message selection
+        message = self.message_list.get_selected_message()
+        settings.setValue("selectedMessage", message.id if message else "")
+
     def _restore_window_state(self) -> None:
-        """Restore window geometry and splitter state."""
+        """Restore window geometry, splitter state, and selection."""
         settings = QSettings("PicoMail", "MainWindow")
 
         geometry = settings.value("geometry")
@@ -1160,6 +1180,29 @@ class MainWindow(QMainWindow):
         splitter_state = settings.value("splitter")
         if splitter_state:
             self.splitter.restoreState(splitter_state)
+
+        # Restore folder selection
+        selected_folder_id = settings.value("selectedFolder", "")
+        selected_message_id = settings.value("selectedMessage", "")
+
+        if selected_folder_id == "__unified__":
+            self.folder_tree.select_unified_inbox()
+        elif selected_folder_id:
+            self.folder_tree.select_folder(selected_folder_id)
+        else:
+            # Default to unified inbox if nothing saved
+            self.folder_tree.select_unified_inbox()
+
+        # Restore message selection after a short delay to let folder loading complete
+        if selected_message_id:
+            QTimer.singleShot(100, lambda: self._restore_message_selection(selected_message_id))
+
+    def _restore_message_selection(self, message_id: str) -> None:
+        """Restore the selected message by ID."""
+        for i, message in enumerate(self.message_list._messages):
+            if message.id == message_id:
+                self.message_list.table.selectRow(i)
+                return
 
     def closeEvent(self, event) -> None:
         """Handle window close."""

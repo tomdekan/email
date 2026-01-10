@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -9,9 +10,13 @@ from PySide6.QtCore import QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSplitter,
     QStatusBar,
@@ -59,6 +64,7 @@ class MainWindow(QMainWindow):
 
         # Create UI components
         self._create_actions()
+        self._create_menu_bar()
         self._create_toolbar()
         self._create_central_widget()
         self._create_status_bar()
@@ -72,10 +78,17 @@ class MainWindow(QMainWindow):
         # Set up vim-style keybindings
         self._setup_keybindings()
 
+        # Start sync engine after window is ready
+        # Delay sync start to ensure UI is fully painted and responsive first
+        QTimer.singleShot(1000, self._start_sync_engine)
+
         # Pending send state
         self._pending_send: dict | None = None
         self._send_timer: QTimer | None = None
         self._send_countdown = 0
+
+        # Search state
+        self._in_search_mode = False
 
     def _init_storage(self) -> None:
         """Initialize database and maildir storage."""
@@ -140,6 +153,62 @@ class MainWindow(QMainWindow):
         self.action_add_account = QAction("Add Account...", self)
         self.action_add_account.setToolTip("Add a new email account")
 
+        # Snooze
+        self.action_snooze = QAction("Snooze", self)
+        self.action_snooze.setShortcut(QKeySequence("H"))
+        self.action_snooze.setToolTip("Snooze message (H)")
+
+    def _create_menu_bar(self) -> None:
+        """Create application menu bar."""
+        menu_bar = self.menuBar()
+
+        # Tools menu
+        tools_menu = menu_bar.addMenu("Tools")
+
+        rebuild_index_action = tools_menu.addAction("Rebuild Index from Maildir")
+        rebuild_index_action.triggered.connect(self._rebuild_index_from_maildir)
+
+        # Help menu
+        help_menu = menu_bar.addMenu("Help")
+
+        open_db_action = help_menu.addAction("Open Database in TablePlus")
+        open_db_action.triggered.connect(self._open_database_in_tableplus)
+
+        reveal_data_action = help_menu.addAction("Reveal Data Folder in Finder")
+        reveal_data_action.triggered.connect(self._reveal_data_folder)
+
+    def _rebuild_index_from_maildir(self) -> None:
+        """Rebuild database index from existing Maildir files."""
+        from picomail.utils.async_helper import run_async
+
+        accounts = self.db.get_all_accounts()
+        if not accounts:
+            self.sync_label.setText("No accounts to index")
+            return
+
+        self.sync_label.setText("Rebuilding index from Maildir...")
+
+        async def rebuild_all():
+            total = 0
+            for account in accounts:
+                count = await self.sync_engine.rebuild_index_from_maildir(account)
+                total += count
+            self.sync_label.setText(f"Indexed {total} messages from Maildir")
+            self._reload_folder_tree()
+            self._refresh_current_folder()
+
+        run_async(rebuild_all())
+
+    def _open_database_in_tableplus(self) -> None:
+        """Open the database in TablePlus."""
+        import subprocess
+        subprocess.run(["open", "-a", "TablePlus", str(self.db.db_path)])
+
+    def _reveal_data_folder(self) -> None:
+        """Reveal the data folder in Finder."""
+        import subprocess
+        subprocess.run(["open", "-R", str(self.db.db_path)])
+
     def _create_toolbar(self) -> None:
         """Create main toolbar."""
         toolbar = QToolBar("Main Toolbar")
@@ -158,6 +227,20 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.action_refresh)
         toolbar.addSeparator()
         toolbar.addAction(self.action_add_account)
+
+        # Spacer to push search to the right
+        spacer = QWidget()
+        spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding,
+                             spacer.sizePolicy().verticalPolicy().Preferred)
+        toolbar.addWidget(spacer)
+
+        # Search field
+        self.search_field = QLineEdit()
+        self.search_field.setPlaceholderText("Search messages... (/)")
+        self.search_field.setMaximumWidth(250)
+        self.search_field.setClearButtonEnabled(True)
+        self.search_field.returnPressed.connect(self._on_search)
+        toolbar.addWidget(self.search_field)
 
     def _create_central_widget(self) -> None:
         """Create the main three-pane layout."""
@@ -201,6 +284,13 @@ class MainWindow(QMainWindow):
         self.sync_label = QLabel("Ready")
         self.status_bar.addWidget(self.sync_label)
 
+        # Sync progress bar (hidden by default)
+        self.sync_progress = QProgressBar()
+        self.sync_progress.setMaximumWidth(200)
+        self.sync_progress.setTextVisible(True)
+        self.sync_progress.hide()
+        self.status_bar.addWidget(self.sync_progress)
+
         # Unread count
         self.unread_label = QLabel("")
         self.status_bar.addPermanentWidget(self.unread_label)
@@ -240,6 +330,10 @@ class MainWindow(QMainWindow):
         self.action_refresh.triggered.connect(self._on_refresh)
         self.action_command_palette.triggered.connect(self._on_command_palette)
         self.action_add_account.triggered.connect(self._on_add_account)
+        self.action_snooze.triggered.connect(self._on_snooze)
+
+        # Clear search when folder changes
+        self.search_field.textChanged.connect(self._on_search_text_changed)
 
     def _setup_keybindings(self) -> None:
         """Set up vim-style keybindings."""
@@ -256,8 +350,15 @@ class MainWindow(QMainWindow):
         # / - search
         pass  # Will be implemented in MessageList widget
 
+    def _start_sync_engine(self) -> None:
+        """Start the sync engine."""
+        accounts = self.db.get_all_accounts()
+        if accounts:
+            self.sync_label.setText("Syncing...")
+            run_async(self.sync_engine.start())
+
     def _load_data(self) -> None:
-        """Load initial data from database."""
+        """Load initial data from database (cached, instant)."""
         # Load accounts
         accounts = self.db.get_all_accounts()
 
@@ -266,16 +367,19 @@ class MainWindow(QMainWindow):
             self.sync_label.setText("No accounts configured. Click 'Add Account' to get started.")
             return
 
-        # Build folder tree
+        # Build folder tree from cached data
         for account in accounts:
             folders = self.db.get_folders_for_account(account.id)
             self.folder_tree.add_account(account, folders)
 
-        # Update unread count
+        # Update unread count from cache
         self._update_unread_count()
 
-        # Select inbox by default
+        # Select inbox and load cached messages immediately
         self.folder_tree.select_unified_inbox()
+
+        # Show status - sync will start shortly
+        self.sync_label.setText("Ready (sync starting...)")
 
     def _update_unread_count(self) -> None:
         """Update the unread count display."""
@@ -288,6 +392,15 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_folder_selected(self, folder: Folder | None) -> None:
         """Handle folder selection."""
+        # Exit search mode when folder changes (unless search field has text)
+        if self._in_search_mode and not self.search_field.text().strip():
+            self._in_search_mode = False
+            self.sync_label.setText("Ready")
+
+        # Skip folder load if in active search mode
+        if self._in_search_mode:
+            return
+
         if folder is None:
             # Unified inbox selected
             messages = self.db.get_unified_messages("inbox")
@@ -300,24 +413,34 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_message_selected(self, message: Message | None) -> None:
         """Handle message selection."""
-        if message:
-            # Load full message content from Maildir
-            if message.maildir_path:
-                parsed = self.maildir.parse_message(message.maildir_path)
-                if parsed:
-                    message.body_text = self.maildir.extract_body_text(parsed)
-                    message.body_html = self.maildir.extract_body_html(parsed)
+        if message is None:
+            self.message_view.set_message(None)
+            self.message_selected.emit(None)
+            return
 
-            # Mark as read if not already
-            if not message.is_read:
-                message.is_read = True
-                self.db.update_message_flags(message.id, is_read=True)
-                if message.maildir_path:
-                    self.maildir.update_flags(message.maildir_path, is_read=True)
-                self._update_unread_count()
+        # Load body from Maildir if needed (do this first, synchronously for now)
+        # The async approach was causing display issues
+        if message.maildir_path and not message.body_html and not message.body_text:
+            parsed = self.maildir.parse_message(message.maildir_path)
+            if parsed:
+                message.body_text = self.maildir.extract_body_text(parsed)
+                message.body_html = self.maildir.extract_body_html(parsed)
 
+        # Show message with body
         self.message_view.set_message(message)
         self.message_selected.emit(message)
+
+        # Mark as read if not already
+        if not message.is_read:
+            message.is_read = True
+            self.db.update_message_flags(message.id, is_read=True)
+            if message.maildir_path:
+                # update_flags moves file from new/ to cur/ and returns new path
+                new_path = self.maildir.update_flags(message.maildir_path, is_read=True)
+                if new_path and new_path != message.maildir_path:
+                    message.maildir_path = new_path
+                    self.db.update_message_path(message.id, new_path)
+            self._update_unread_count()
 
     @Slot(object)
     def _on_message_double_clicked(self, message: Message) -> None:
@@ -489,17 +612,77 @@ class MainWindow(QMainWindow):
     def _on_archive(self) -> None:
         """Archive selected message."""
         message = self.message_list.get_selected_message()
-        if message:
-            # TODO: Move message to archive
-            self.sync_label.setText("Archive not yet implemented")
+        if not message:
+            return
+
+        run_async(self._move_message_to_folder(message, "archive"))
 
     @Slot()
     def _on_delete(self) -> None:
         """Delete selected message."""
         message = self.message_list.get_selected_message()
-        if message:
-            # TODO: Move message to trash
-            self.sync_label.setText("Delete not yet implemented")
+        if not message:
+            return
+
+        run_async(self._move_message_to_folder(message, "trash"))
+
+    async def _move_message_to_folder(self, message: Message, target_type: str) -> None:
+        """Move a message to archive or trash folder.
+
+        Args:
+            message: Message to move
+            target_type: "archive" or "trash"
+        """
+        try:
+            account = self.db.get_account(message.account_id)
+            if not account:
+                self.sync_label.setText("Account not found")
+                return
+
+            # Get source folder
+            source_folder = self.db.get_folder(message.folder_id)
+            if not source_folder:
+                self.sync_label.setText("Source folder not found")
+                return
+
+            # Find target folder
+            target_folder = self.db.get_folder_by_type(account.id, target_type)
+            if not target_folder:
+                self.sync_label.setText(f"No {target_type} folder found")
+                return
+
+            # Get backend and move on server
+            backend = await self.sync_engine.get_backend(account)
+            new_uid = await backend.move_message(
+                message.remote_uid,
+                source_folder.remote_name,
+                target_folder.remote_name,
+            )
+
+            # Update local storage
+            if message.maildir_path:
+                self.maildir.delete_message(message.maildir_path)
+
+            # Update database - delete from old location
+            self.db.delete_message(message.id)
+            self.db.update_folder_counts(source_folder.id)
+            self.db.update_folder_counts(target_folder.id)
+
+            # Refresh message list
+            current_folder = self.folder_tree.get_selected_folder()
+            if current_folder:
+                messages = self.db.get_messages_for_folder(current_folder.id)
+            else:
+                messages = self.db.get_unified_messages("inbox")
+            self.message_list.set_messages(messages)
+            self.message_view.set_message(None)
+
+            action = "Archived" if target_type == "archive" else "Deleted"
+            self.sync_label.setText(f"{action} message")
+            self._update_unread_count()
+
+        except Exception as e:
+            self.sync_label.setText(f"Move failed: {e}")
 
     @Slot()
     def _on_refresh(self) -> None:
@@ -512,6 +695,99 @@ class MainWindow(QMainWindow):
         """Open command palette."""
         # TODO: Implement command palette
         self.sync_label.setText("Command palette not yet implemented")
+
+    @Slot()
+    def _on_search(self) -> None:
+        """Execute search query."""
+        query = self.search_field.text().strip()
+        if not query:
+            self._exit_search_mode()
+            return
+
+        try:
+            self._in_search_mode = True
+            messages = self.db.search_messages(query)
+            self.message_list.set_messages(messages)
+            self.sync_label.setText(f"Search: {len(messages)} results for '{query}'")
+        except Exception as e:
+            self.sync_label.setText(f"Search failed: {e}")
+
+    @Slot(str)
+    def _on_search_text_changed(self, text: str) -> None:
+        """Handle search text changes."""
+        if not text.strip() and self._in_search_mode:
+            self._exit_search_mode()
+
+    def _exit_search_mode(self) -> None:
+        """Exit search mode and return to folder view."""
+        self._in_search_mode = False
+        current_folder = self.folder_tree.get_selected_folder()
+        if current_folder:
+            messages = self.db.get_messages_for_folder(current_folder.id)
+        else:
+            messages = self.db.get_unified_messages("inbox")
+        self.message_list.set_messages(messages)
+        self.sync_label.setText("Ready")
+
+    @Slot()
+    def _on_snooze(self) -> None:
+        """Snooze selected message."""
+        message = self.message_list.get_selected_message()
+        if not message:
+            return
+
+        # Show snooze options menu
+        menu = QMenu(self)
+        menu.addAction("1 hour", lambda: self._snooze_message(message, hours=1))
+        menu.addAction("3 hours", lambda: self._snooze_message(message, hours=3))
+        menu.addAction("Tomorrow morning", lambda: self._snooze_message(message, tomorrow=True))
+        menu.addAction("Next week", lambda: self._snooze_message(message, days=7))
+        menu.addAction("Custom...", lambda: self._snooze_message_custom(message))
+
+        if message.snoozed_until:
+            menu.addSeparator()
+            menu.addAction("Remove snooze", lambda: self._unsnooze_message(message))
+
+        menu.exec(self.mapToGlobal(self.message_list.pos()))
+
+    def _snooze_message(
+        self,
+        message: Message,
+        hours: int = 0,
+        days: int = 0,
+        tomorrow: bool = False,
+    ) -> None:
+        """Snooze a message until a specified time."""
+        now = datetime.now()
+
+        if tomorrow:
+            # Tomorrow at 9 AM
+            until = (now + timedelta(days=1)).replace(hour=9, minute=0, second=0)
+        else:
+            until = now + timedelta(hours=hours, days=days)
+
+        self.db.snooze_message(message.id, until)
+        message.snoozed_until = until
+        self.sync_label.setText(f"Snoozed until {until.strftime('%b %d, %H:%M')}")
+
+    def _snooze_message_custom(self, message: Message) -> None:
+        """Show dialog for custom snooze duration."""
+        hours, ok = QInputDialog.getInt(
+            self,
+            "Snooze",
+            "Snooze for how many hours?",
+            value=24,
+            min=1,
+            max=720,  # 30 days
+        )
+        if ok:
+            self._snooze_message(message, hours=hours)
+
+    def _unsnooze_message(self, message: Message) -> None:
+        """Remove snooze from a message."""
+        self.db.unsnooze_message(message.id)
+        message.snoozed_until = None
+        self.sync_label.setText("Snooze removed")
 
     @Slot()
     def _on_add_account(self) -> None:
@@ -536,15 +812,40 @@ class MainWindow(QMainWindow):
         """Handle sync progress update."""
         self.sync_label.setText(progress.message)
 
+        # Show/update progress bar when downloading messages
+        if progress.total > 0:
+            self.sync_progress.setMaximum(progress.total)
+            self.sync_progress.setValue(progress.current)
+            self.sync_progress.show()
+
+            # Refresh message list periodically during download (every 50 messages)
+            if progress.current > 0 and progress.current % 50 == 0:
+                self._refresh_current_folder()
+        else:
+            self.sync_progress.hide()
+
+    def _refresh_current_folder(self) -> None:
+        """Refresh the message list for the currently selected folder."""
+        current_folder = self.folder_tree.get_selected_folder()
+        if current_folder is None:
+            # Unified inbox
+            messages = self.db.get_unified_messages("inbox")
+        else:
+            messages = self.db.get_messages_for_folder(current_folder.id)
+        self.message_list.set_messages(messages, preserve_selection=True)
+
     def _on_sync_status_change(self, account_id: str, status: SyncStatus) -> None:
         """Handle sync status change."""
         if status == SyncStatus.IDLE:
             self.sync_label.setText("Ready")
+            self.sync_progress.hide()
             self._reload_folder_tree()
+            self._refresh_current_folder()
             self._update_unread_count()
         elif status == SyncStatus.SYNCING:
             self.sync_label.setText("Syncing...")
         elif status == SyncStatus.ERROR:
+            self.sync_progress.hide()
             state = self.sync_engine.get_status(account_id)
             error = state.last_error if state else "Unknown error"
             self.sync_label.setText(f"Sync error: {error}")
@@ -556,11 +857,32 @@ class MainWindow(QMainWindow):
         if current_folder and current_folder.id == message.folder_id:
             # Refresh message list
             messages = self.db.get_messages_for_folder(current_folder.id)
-            self.message_list.set_messages(messages)
+            self.message_list.set_messages(messages, preserve_selection=True)
 
         self._update_unread_count()
 
-        # TODO: Show native notification
+        # Show native macOS notification
+        self._show_notification(message)
+
+    def _show_notification(self, message: Message) -> None:
+        """Show a native macOS notification for a new message."""
+        try:
+            from mac_notifications import client
+
+            sender = message.get_display_from()
+            subject = message.subject or "(no subject)"
+
+            client.create_notification(
+                title=f"New email from {sender}",
+                subtitle=subject,
+                text=message.snippet or "",
+            )
+        except ImportError:
+            # mac-notifications not installed, skip
+            pass
+        except Exception:
+            # Notification failed, not critical
+            pass
 
     def _reload_folder_tree(self) -> None:
         """Reload the folder tree from database."""

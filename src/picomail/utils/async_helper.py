@@ -98,6 +98,22 @@ def async_slot(func: Callable[..., Coroutine]) -> Callable[..., None]:
     return wrapper
 
 
+def run_in_thread(func: Callable[..., T]) -> Callable[..., "asyncio.Future[T]"]:
+    """Run a blocking function in a thread pool.
+
+    Use this to run CPU-bound or blocking I/O operations without
+    blocking the Qt event loop.
+
+    Usage:
+        result = await run_in_thread(blocking_function)(arg1, arg2)
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs) -> asyncio.Future[T]:
+        loop = asyncio.get_event_loop()
+        return loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
+    return wrapper
+
+
 class PeriodicTask:
     """Run an async function periodically.
 

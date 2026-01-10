@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 logger = structlog.get_logger()
 
 # Database schema version - increment when schema changes
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 -- Schema version tracking
@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS messages (
     maildir_path TEXT,
     size_bytes INTEGER DEFAULT 0,
     has_attachments INTEGER DEFAULT 0,
+    snoozed_until TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(account_id, folder_id, remote_uid)
@@ -285,15 +286,32 @@ class Database:
     # ==================== Folder Operations ====================
 
     def save_folder(self, folder: Folder) -> None:
-        """Save or update a folder."""
+        """Save or update a folder.
+
+        Uses ON CONFLICT to preserve existing folder ID when updating,
+        preventing cascade deletion of messages.
+        """
         data = folder.to_db_dict()
         self.connection.execute(
             """
-            INSERT OR REPLACE INTO folders
+            INSERT INTO folders
             (id, account_id, name, remote_name, folder_type, parent_id,
              delimiter, unread_count, total_count, uidvalidity, uidnext,
              highestmodseq, is_subscribed, is_selectable, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id, remote_name) DO UPDATE SET
+                name = excluded.name,
+                folder_type = excluded.folder_type,
+                parent_id = excluded.parent_id,
+                delimiter = excluded.delimiter,
+                unread_count = excluded.unread_count,
+                total_count = excluded.total_count,
+                uidvalidity = excluded.uidvalidity,
+                uidnext = excluded.uidnext,
+                highestmodseq = excluded.highestmodseq,
+                is_subscribed = excluded.is_subscribed,
+                is_selectable = excluded.is_selectable,
+                updated_at = excluded.updated_at
             """,
             (
                 data["id"],
@@ -366,17 +384,38 @@ class Database:
     # ==================== Message Operations ====================
 
     def save_message(self, message: Message) -> None:
-        """Save or update a message."""
+        """Save or update a message.
+
+        Uses ON CONFLICT to handle duplicate messages by remote_uid,
+        preserving the existing message ID and updating metadata.
+        """
         data = message.to_db_dict()
         self.connection.execute(
             """
-            INSERT OR REPLACE INTO messages
+            INSERT INTO messages
             (id, account_id, folder_id, remote_uid, message_id, in_reply_to,
              references_header, thread_id, subject, from_address, from_name,
              to_addresses, cc_addresses, date_sent, date_received, snippet,
              is_read, is_flagged, is_answered, is_draft, maildir_path,
-             size_bytes, has_attachments, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             size_bytes, has_attachments, snoozed_until, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id, folder_id, remote_uid) DO UPDATE SET
+                message_id = excluded.message_id,
+                in_reply_to = excluded.in_reply_to,
+                references_header = excluded.references_header,
+                thread_id = excluded.thread_id,
+                subject = excluded.subject,
+                from_address = excluded.from_address,
+                from_name = excluded.from_name,
+                to_addresses = excluded.to_addresses,
+                cc_addresses = excluded.cc_addresses,
+                date_sent = excluded.date_sent,
+                date_received = excluded.date_received,
+                snippet = excluded.snippet,
+                maildir_path = excluded.maildir_path,
+                size_bytes = excluded.size_bytes,
+                has_attachments = excluded.has_attachments,
+                updated_at = excluded.updated_at
             """,
             (
                 data["id"],
@@ -402,6 +441,7 @@ class Database:
                 data["maildir_path"],
                 data["size_bytes"],
                 data["has_attachments"],
+                data["snoozed_until"],
                 data["created_at"],
                 data["updated_at"],
             ),
@@ -461,6 +501,30 @@ class Database:
         )
         return cursor.fetchone()[0]
 
+    def count_messages_for_account(self, account_id: str) -> int:
+        """Count all messages for an account."""
+        cursor = self.connection.execute(
+            "SELECT COUNT(*) FROM messages WHERE account_id = ?",
+            (account_id,),
+        )
+        return cursor.fetchone()[0]
+
+    def get_highest_uid_for_folder(self, folder_id: str) -> str | None:
+        """Get the highest remote UID for a folder.
+
+        Used for quick sync to only fetch messages with UID > this value.
+        """
+        cursor = self.connection.execute(
+            """
+            SELECT MAX(CAST(remote_uid AS INTEGER))
+            FROM messages
+            WHERE folder_id = ? AND remote_uid IS NOT NULL
+            """,
+            (folder_id,),
+        )
+        result = cursor.fetchone()[0]
+        return str(result) if result else None
+
     def update_message_flags(
         self,
         message_id: str,
@@ -492,9 +556,45 @@ class Database:
                 params,
             )
 
+    def update_message_path(self, message_id: str, maildir_path: str) -> None:
+        """Update message maildir path (after file is moved)."""
+        self.connection.execute(
+            "UPDATE messages SET maildir_path = ?, updated_at = ? WHERE id = ?",
+            (maildir_path, datetime.now().isoformat(), message_id),
+        )
+
     def delete_message(self, message_id: str) -> None:
         """Delete a message."""
         self.connection.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+
+    def snooze_message(self, message_id: str, until: datetime) -> None:
+        """Snooze a message until a specified time."""
+        self.connection.execute(
+            "UPDATE messages SET snoozed_until = ?, updated_at = ? WHERE id = ?",
+            (until.isoformat(), datetime.now().isoformat(), message_id),
+        )
+
+    def unsnooze_message(self, message_id: str) -> None:
+        """Remove snooze from a message."""
+        self.connection.execute(
+            "UPDATE messages SET snoozed_until = NULL, updated_at = ? WHERE id = ?",
+            (datetime.now().isoformat(), message_id),
+        )
+
+    def get_snoozed_messages_due(self) -> list[Message]:
+        """Get all snoozed messages that are now due."""
+        from picomail.core.models import Message
+
+        now = datetime.now().isoformat()
+        cursor = self.connection.execute(
+            """
+            SELECT * FROM messages
+            WHERE snoozed_until IS NOT NULL AND snoozed_until <= ?
+            ORDER BY snoozed_until ASC
+            """,
+            (now,),
+        )
+        return [Message.from_db_row(dict(row)) for row in cursor.fetchall()]
 
     # ==================== Thread Operations ====================
 

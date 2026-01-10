@@ -216,26 +216,46 @@ class MessageList(QWidget):
             self._update_row(self.table.currentRow(), message)
             # TODO: Emit signal to update database
 
-    def set_messages(self, messages: list[Message]) -> None:
+    def set_messages(self, messages: list[Message], preserve_selection: bool = False) -> None:
         """Set the list of messages to display.
 
         Args:
             messages: List of messages to display
+            preserve_selection: If True, try to keep the same message selected
         """
+        # Remember current selection
+        selected_id = None
+        if preserve_selection:
+            current = self.get_selected_message()
+            if current:
+                selected_id = current.id
+
         self._messages = messages
-        self._refresh_table()
+        self._refresh_table(selected_id)
 
-    def _refresh_table(self) -> None:
+    def _refresh_table(self, preserve_message_id: str | None = None) -> None:
         """Refresh the table with current messages."""
-        self.table.setRowCount(0)
-        self.table.setRowCount(len(self._messages))
+        # Disable updates during bulk population for performance
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(self._messages))
 
-        for row, message in enumerate(self._messages):
-            self._populate_row(row, message)
+            for row, message in enumerate(self._messages):
+                self._populate_row(row, message)
 
-        # Select first row if any
-        if self._messages:
-            self.table.selectRow(0)
+            # Try to restore previous selection
+            if preserve_message_id:
+                for row, message in enumerate(self._messages):
+                    if message.id == preserve_message_id:
+                        self.table.selectRow(row)
+                        return
+
+            # Select first row if any (only if no preserved selection)
+            if self._messages:
+                self.table.selectRow(0)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def _populate_row(self, row: int, message: Message) -> None:
         """Populate a table row with message data."""

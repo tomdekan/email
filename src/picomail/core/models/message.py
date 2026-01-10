@@ -106,6 +106,9 @@ class Message(BaseModel):
     size_bytes: int = 0
     has_attachments: bool = False
 
+    # Snooze
+    snoozed_until: datetime | None = None
+
     # Timestamps
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)
@@ -178,6 +181,7 @@ class Message(BaseModel):
             "maildir_path": self.maildir_path,
             "size_bytes": self.size_bytes,
             "has_attachments": self.has_attachments,
+            "snoozed_until": self.snoozed_until.isoformat() if self.snoozed_until else None,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
@@ -224,6 +228,11 @@ class Message(BaseModel):
             maildir_path=row.get("maildir_path"),
             size_bytes=row.get("size_bytes", 0),
             has_attachments=bool(row.get("has_attachments", False)),
+            snoozed_until=(
+                datetime.fromisoformat(row["snoozed_until"])
+                if row.get("snoozed_until")
+                else None
+            ),
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )

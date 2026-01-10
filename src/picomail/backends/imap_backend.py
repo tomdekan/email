@@ -57,6 +57,8 @@ class IMAPBackend(AbstractBackend):
         self._idle_event: asyncio.Event = asyncio.Event()
         self._current_folder: str | None = None
         self._capabilities: set[str] = set()
+        # Lock to serialize all IMAP operations (aioimaplib doesn't support concurrent commands)
+        self._lock: asyncio.Lock = asyncio.Lock()
 
     @property
     def config(self):
@@ -140,28 +142,29 @@ class IMAPBackend(AbstractBackend):
 
         username = self.config.username
 
-        try:
-            if oauth_token and "AUTH=XOAUTH2" in self._capabilities:
-                # OAuth2 authentication
-                logger.info("Authenticating with OAuth2", username=username)
-                auth_string = f"user={username}\x01auth=Bearer {oauth_token}\x01\x01"
-                response = await self._client.authenticate("XOAUTH2", lambda x: auth_string)
-            else:
-                # Plain password authentication
-                logger.info("Authenticating with password", username=username)
-                response = await self._client.login(username, password)
+        async with self._lock:
+            try:
+                if oauth_token and "AUTH=XOAUTH2" in self._capabilities:
+                    # OAuth2 authentication
+                    logger.info("Authenticating with OAuth2", username=username)
+                    auth_string = f"user={username}\x01auth=Bearer {oauth_token}\x01\x01"
+                    response = await self._client.authenticate("XOAUTH2", lambda x: auth_string)
+                else:
+                    # Plain password authentication
+                    logger.info("Authenticating with password", username=username)
+                    response = await self._client.login(username, password)
 
-            if response.result != "OK":
-                raise AuthenticationError(f"Authentication failed: {response.lines}")
+                if response.result != "OK":
+                    raise AuthenticationError(f"Authentication failed: {response.lines}")
 
-            logger.info("Authentication successful", username=username)
+                logger.info("Authentication successful", username=username)
 
-        except aioimaplib.Abort as e:
-            raise AuthenticationError(f"Authentication aborted: {e}") from e
-        except Exception as e:
-            if "Authentication" in str(type(e).__name__):
-                raise
-            raise AuthenticationError(f"Authentication failed: {e}") from e
+            except aioimaplib.Abort as e:
+                raise AuthenticationError(f"Authentication aborted: {e}") from e
+            except Exception as e:
+                if "Authentication" in str(type(e).__name__):
+                    raise
+                raise AuthenticationError(f"Authentication failed: {e}") from e
 
     # ==================== Folder Operations ====================
 
@@ -170,16 +173,17 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        response = await self._client.list('""', "*")
+        async with self._lock:
+            response = await self._client.list('""', "*")
         if response.result != "OK":
             logger.error("Failed to list folders", response=response.lines)
             return []
 
         folders = []
-        # Parse LIST response: * LIST (\flags) "delimiter" "name"
+        # Parse LIST response - aioimaplib strips "* LIST " prefix
+        # Format: (\flags) "delimiter" name OR (\flags) "delimiter" "quoted name"
         list_pattern = re.compile(
-            r'\* LIST \(([^)]*)\) "([^"]*)" "?([^"]*)"?',
-            re.IGNORECASE,
+            r'\(([^)]*)\)\s+"([^"]*)"\s+(?:"([^"]+)"|(\S+))',
         )
 
         for line in response.lines:
@@ -188,31 +192,43 @@ class IMAPBackend(AbstractBackend):
 
             match = list_pattern.match(line)
             if match:
-                flags_str, delimiter, name = match.groups()
+                flags_str, delimiter, quoted_name, unquoted_name = match.groups()
+                name = quoted_name or unquoted_name or ""
                 flags = [f.strip() for f in flags_str.split() if f.strip()]
 
                 # Check if folder is selectable
                 is_selectable = "\\Noselect" not in flags
 
-                folders.append(
-                    FolderInfo(
-                        name=name,
-                        remote_name=name,
-                        delimiter=delimiter or "/",
-                        flags=flags,
-                        is_selectable=is_selectable,
+                if name:
+                    folders.append(
+                        FolderInfo(
+                            name=name,
+                            remote_name=name,
+                            delimiter=delimiter or "/",
+                            flags=flags,
+                            is_selectable=is_selectable,
+                        )
                     )
-                )
+            elif line.strip():
+                # Debug: log unparseable LIST lines
+                logger.debug("Unparsed LIST response", line=line)
 
         logger.debug("Listed folders", count=len(folders))
         return folders
 
     async def select_folder(self, folder_name: str) -> FolderInfo:
-        """Select a folder."""
+        """Select a folder (acquires lock)."""
+        async with self._lock:
+            return await self._select_folder_unlocked(folder_name)
+
+    async def _select_folder_unlocked(self, folder_name: str) -> FolderInfo:
+        """Select a folder (internal, caller must hold lock)."""
         if not self._client:
             raise ConnectionError("Not connected")
 
-        response = await self._client.select(folder_name)
+        # Quote folder names with spaces or special characters
+        quoted_name = f'"{folder_name}"' if " " in folder_name else folder_name
+        response = await self._client.select(quoted_name)
         if response.result != "OK":
             raise FolderNotFoundError(f"Folder not found: {folder_name}")
 
@@ -263,18 +279,20 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        response = await self._client.create(folder_name)
-        if response.result != "OK":
-            raise Exception(f"Failed to create folder: {response.lines}")
+        async with self._lock:
+            response = await self._client.create(folder_name)
+            if response.result != "OK":
+                raise Exception(f"Failed to create folder: {response.lines}")
 
     async def delete_folder(self, folder_name: str) -> None:
         """Delete a folder."""
         if not self._client:
             raise ConnectionError("Not connected")
 
-        response = await self._client.delete(folder_name)
-        if response.result != "OK":
-            raise Exception(f"Failed to delete folder: {response.lines}")
+        async with self._lock:
+            response = await self._client.delete(folder_name)
+            if response.result != "OK":
+                raise Exception(f"Failed to delete folder: {response.lines}")
 
     # ==================== Message Operations ====================
 
@@ -288,20 +306,21 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        # Select folder if needed
-        if self._current_folder != folder_name:
-            await self.select_folder(folder_name)
+        async with self._lock:
+            # Select folder if needed
+            if self._current_folder != folder_name:
+                await self._select_folder_unlocked(folder_name)
 
-        # First, get UIDs using SEARCH (more reliable)
-        if since_uid:
-            search_criteria = f"UID {int(since_uid) + 1}:*"
-        else:
-            search_criteria = "ALL"
+            # Get UIDs using UID SEARCH
+            if since_uid:
+                search_criteria = f"UID {int(since_uid) + 1}:*"
+            else:
+                search_criteria = "ALL"
 
-        search_response = await self._client.uid("SEARCH", search_criteria)
+            search_response = await self._client.uid_search(search_criteria)
 
         if search_response.result != "OK":
-            logger.warning("SEARCH failed", response=search_response.lines)
+            logger.warning("UID SEARCH failed", response=search_response.lines)
             return []
 
         # Parse UIDs from search result
@@ -309,21 +328,21 @@ class IMAPBackend(AbstractBackend):
         for line in search_response.lines:
             if isinstance(line, bytes):
                 line = line.decode("utf-8", errors="replace")
-            # SEARCH response is like: "* SEARCH 1 2 3 4 5" or just numbers
-            parts = line.replace("* SEARCH", "").strip().split()
+            # UID SEARCH response contains UIDs directly
+            parts = line.replace("SEARCH", "").strip().split()
             for part in parts:
                 if part.isdigit():
                     uids.append(part)
 
         if not uids:
-            logger.debug("No messages in folder", folder=folder_name)
+            logger.info("No messages found in folder", folder=folder_name)
             return []
 
         # Apply limit (get most recent)
         if limit and len(uids) > limit:
             uids = uids[-limit:]
 
-        logger.debug("Found UIDs", folder=folder_name, count=len(uids), uids=uids[:10])
+        logger.info("Found UIDs in folder", folder=folder_name, count=len(uids), sample=uids[:5])
 
         # Create basic envelopes with just UIDs - full data fetched during sync
         messages = []
@@ -407,19 +426,28 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        if self._current_folder != folder_name:
-            await self.select_folder(folder_name)
+        async with self._lock:
+            if self._current_folder != folder_name:
+                await self._select_folder_unlocked(folder_name)
 
-        response = await self._client.uid("FETCH", uid, "(RFC822)")
+            # Use UID FETCH to get the message by UID
+            response = await self._client.uid("FETCH", uid, "(RFC822)")
 
         if response.result != "OK":
             raise MessageNotFoundError(f"Message not found: {uid}")
 
         # Extract message body from response
+        # aioimaplib returns message bodies as bytes or bytearray in the lines array
         for line in response.lines:
-            if isinstance(line, bytes) and len(line) > 100:
-                # This is likely the message body
-                return line
+            if isinstance(line, (bytes, bytearray)):
+                # Convert bytearray to bytes for consistent return type
+                line_bytes = bytes(line) if isinstance(line, bytearray) else line
+                # Check if this is the message body (contains RFC822 headers)
+                if b"From:" in line_bytes or b"Date:" in line_bytes or b"Subject:" in line_bytes:
+                    return line_bytes
+                # Or if it's a large chunk that's not a status line
+                if len(line_bytes) > 200:
+                    return line_bytes
 
         raise MessageNotFoundError(f"Message body not found: {uid}")
 
@@ -432,24 +460,39 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        if self._current_folder != folder_name:
-            await self.select_folder(folder_name)
+        async with self._lock:
+            if self._current_folder != folder_name:
+                await self._select_folder_unlocked(folder_name)
 
-        uid_set = ",".join(uids)
-        response = await self._client.uid("FETCH", uid_set, "(RFC822)")
+            uid_set = ",".join(uids)
+            try:
+                response = await self._client.uid("FETCH", uid_set, "(RFC822)")
+            except TypeError as e:
+                logger.error("FETCH failed", error=str(e), uid_set=uid_set, folder=folder_name)
+                raise
 
         results = {}
         current_uid = None
 
         for line in response.lines:
-            if isinstance(line, str) and "FETCH" in line:
-                uid_match = re.search(r"UID\s+(\d+)", line)
+            # Convert bytes-like to str for metadata parsing
+            if isinstance(line, (bytes, bytearray, memoryview)):
+                line_str = bytes(line).decode("utf-8", errors="replace")
+                is_binary = True
+            else:
+                line_str = str(line)
+                is_binary = False
+
+            if "FETCH" in line_str and "UID" in line_str:
+                uid_match = re.search(r"UID\s+(\d+)", line_str)
                 if uid_match:
                     current_uid = uid_match.group(1)
-            elif isinstance(line, bytes) and current_uid:
-                results[current_uid] = line
+            elif is_binary and current_uid:
+                # This is the message body
+                results[current_uid] = bytes(line) if not isinstance(line, bytes) else line
                 current_uid = None
 
+        logger.debug("Fetched messages batch", requested=len(uids), received=len(results))
         return results
 
     async def move_message(
@@ -462,21 +505,22 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        if self._current_folder != from_folder:
-            await self.select_folder(from_folder)
+        async with self._lock:
+            if self._current_folder != from_folder:
+                await self._select_folder_unlocked(from_folder)
 
-        # Check for MOVE capability
-        if "MOVE" in self._capabilities:
-            response = await self._client.uid("MOVE", uid, to_folder)
-        else:
-            # Fallback: COPY + DELETE
-            response = await self._client.uid("COPY", uid, to_folder)
-            if response.result == "OK":
-                await self._client.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
-                await self._client.expunge()
+            # Check for MOVE capability
+            if "MOVE" in self._capabilities:
+                response = await self._client.uid("MOVE", uid, to_folder)
+            else:
+                # Fallback: COPY + DELETE
+                response = await self._client.uid("COPY", uid, to_folder)
+                if response.result == "OK":
+                    await self._client.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
+                    await self._client.expunge()
 
-        if response.result != "OK":
-            raise Exception(f"Move failed: {response.lines}")
+            if response.result != "OK":
+                raise Exception(f"Move failed: {response.lines}")
 
         # Try to get new UID from COPYUID response
         for line in response.lines:
@@ -497,12 +541,13 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        if self._current_folder != from_folder:
-            await self.select_folder(from_folder)
+        async with self._lock:
+            if self._current_folder != from_folder:
+                await self._select_folder_unlocked(from_folder)
 
-        response = await self._client.uid("COPY", uid, to_folder)
-        if response.result != "OK":
-            raise Exception(f"Copy failed: {response.lines}")
+            response = await self._client.uid("COPY", uid, to_folder)
+            if response.result != "OK":
+                raise Exception(f"Copy failed: {response.lines}")
 
         # Try to get new UID
         for line in response.lines:
@@ -518,13 +563,14 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        if self._current_folder != folder_name:
-            await self.select_folder(folder_name)
+        async with self._lock:
+            if self._current_folder != folder_name:
+                await self._select_folder_unlocked(folder_name)
 
-        # Mark as deleted
-        await self._client.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
-        # Expunge
-        await self._client.expunge()
+            # Mark as deleted
+            await self._client.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
+            # Expunge
+            await self._client.expunge()
 
     async def set_flags(
         self,
@@ -537,13 +583,14 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        if self._current_folder != folder_name:
-            await self.select_folder(folder_name)
+        async with self._lock:
+            if self._current_folder != folder_name:
+                await self._select_folder_unlocked(folder_name)
 
-        flag_str = "(" + " ".join(flags) + ")"
-        mode = "+FLAGS" if add else "-FLAGS"
+            flag_str = "(" + " ".join(flags) + ")"
+            mode = "+FLAGS" if add else "-FLAGS"
 
-        await self._client.uid("STORE", uid, mode, flag_str)
+            await self._client.uid("STORE", uid, mode, flag_str)
 
     async def mark_read(self, folder_name: str, uid: str) -> None:
         """Mark a message as read."""
@@ -605,7 +652,7 @@ class IMAPBackend(AbstractBackend):
         if not self._client:
             raise ConnectionError("Not connected")
 
-        # Find drafts folder
+        # Find drafts folder (list_folders acquires its own lock)
         folders = await self.list_folders()
         draft_folder = None
         for f in folders:
@@ -618,14 +665,15 @@ class IMAPBackend(AbstractBackend):
             draft_folder = "Drafts"
 
         # Append to drafts
-        response = await self._client.append(
-            draft_folder,
-            raw_message,
-            flags="(\\Draft)",
-        )
+        async with self._lock:
+            response = await self._client.append(
+                draft_folder,
+                raw_message,
+                flags="(\\Draft)",
+            )
 
-        if response.result != "OK":
-            raise Exception(f"Failed to save draft: {response.lines}")
+            if response.result != "OK":
+                raise Exception(f"Failed to save draft: {response.lines}")
 
         # Try to get UID
         for line in response.lines:
@@ -647,20 +695,22 @@ class IMAPBackend(AbstractBackend):
             logger.warning("Server does not support IDLE")
             return
 
-        if self._current_folder != folder_name:
-            await self.select_folder(folder_name)
+        async with self._lock:
+            if self._current_folder != folder_name:
+                await self._select_folder_unlocked(folder_name)
 
-        await self._client.idle_start()
-        self._idle_event.clear()
-        logger.debug("IDLE started", folder=folder_name)
+            await self._client.idle_start()
+            self._idle_event.clear()
+            logger.debug("IDLE started", folder=folder_name)
 
     async def idle_stop(self) -> None:
         """Stop IDLE mode."""
         if self._client and hasattr(self._client, "idle_done"):
-            try:
-                await self._client.idle_done()
-            except Exception:
-                pass
+            async with self._lock:
+                try:
+                    await self._client.idle_done()
+                except Exception:
+                    pass
         self._idle_event.set()
         logger.debug("IDLE stopped")
 

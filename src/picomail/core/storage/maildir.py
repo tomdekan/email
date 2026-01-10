@@ -7,6 +7,7 @@ messages to be accessed by other email tools and easily backed up.
 from __future__ import annotations
 
 import email
+import email.policy
 import mailbox
 import os
 import socket
@@ -210,10 +211,53 @@ class MaildirStorage:
         full_path = self.base_path / relative_path
 
         if not full_path.exists():
-            logger.warning("Message not found", path=relative_path)
-            return None
+            # Try alternate location (new <-> cur) since file may have been moved
+            alt_path = self._find_alternate_path(relative_path)
+            if alt_path:
+                full_path = self.base_path / alt_path
+            else:
+                logger.warning("Message not found", path=relative_path)
+                return None
 
         return full_path.read_bytes()
+
+    def _find_alternate_path(self, relative_path: str) -> str | None:
+        """Try to find message in alternate location (new <-> cur).
+
+        When messages are marked read, they move from new/ to cur/.
+        This handles stale paths in the database.
+        """
+        path = Path(relative_path)
+        parts = list(path.parts)
+
+        # Find and swap new <-> cur
+        for i, part in enumerate(parts):
+            if part == "new":
+                parts[i] = "cur"
+                break
+            elif part == "cur":
+                parts[i] = "new"
+                break
+        else:
+            return None
+
+        # The filename might have flags appended in cur/
+        alt_base = self.base_path / Path(*parts)
+
+        # First try exact match
+        if alt_base.exists():
+            return str(Path(*parts))
+
+        # Try with flag suffix pattern (filename:2,S etc)
+        parent = alt_base.parent
+        base_name = alt_base.name.split(":")[0]  # Remove any existing flags
+
+        if parent.exists():
+            for f in parent.iterdir():
+                if f.name.startswith(base_name):
+                    return str(f.relative_to(self.base_path))
+
+        return None
 
     def parse_message(self, relative_path: str) -> EmailMessage | None:
         """Read and parse a message.

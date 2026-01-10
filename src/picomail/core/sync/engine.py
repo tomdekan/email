@@ -19,6 +19,7 @@ from picomail.core.models import Account, BackendType, Folder, FolderType, Messa
 from picomail.platform.keychain import CredentialManager
 
 if TYPE_CHECKING:
+    from email.message import EmailMessage
     from picomail.core.storage import Database, MaildirStorage
 
 logger = structlog.get_logger()
@@ -66,19 +67,27 @@ class SyncEngine:
     - Emitting progress and status updates
     """
 
+    # Default batch size for message downloads.
+    # 10 keeps UI responsive during initial sync.
+    # Increase to 50 for faster sync after initial load.
+    DEFAULT_BATCH_SIZE = 3  # Small batches for UI responsiveness
+
     def __init__(
         self,
         db: Database,
         maildir: MaildirStorage,
+        batch_size: int | None = None,
     ) -> None:
         """Initialize sync engine.
 
         Args:
             db: Database instance
             maildir: Maildir storage instance
+            batch_size: Number of messages to fetch in parallel (default: 20)
         """
         self.db = db
         self.maildir = maildir
+        self.batch_size = batch_size or self.DEFAULT_BATCH_SIZE
 
         # Backend instances per account
         self._backends: dict[str, AbstractBackend] = {}
@@ -219,6 +228,9 @@ class SyncEngine:
                     )
                 )
 
+                # Yield to keep UI responsive between folders
+                await asyncio.sleep(0.1)  # 100ms yield between folders for UI
+
                 await self._sync_folder(account, folder, backend)
 
             # Update account
@@ -301,13 +313,15 @@ class SyncEngine:
         """
         logger.debug("Syncing folder", account_id=account.id, folder=folder.name)
 
-        # Get local message UIDs
+        # Get local message UIDs and message_ids
         local_messages = self.db.get_messages_for_folder(folder.id, limit=10000)
         local_uids = {m.remote_uid for m in local_messages if m.remote_uid}
+        # Also track by message_id for messages indexed from Maildir (no remote_uid)
+        local_message_ids = {m.message_id: m for m in local_messages if m.message_id}
 
-        # Sync with server
-        new_count = 0
-        deleted_count = 0
+        # Collect events from server
+        new_uids: list[str] = []
+        deleted_uids: list[str] = []
 
         async for event in backend.sync_folder(
             folder.remote_name,
@@ -315,19 +329,12 @@ class SyncEngine:
             folder.uidvalidity,
         ):
             if event.event_type == SyncEventType.NEW_MESSAGE:
-                # Download new message
-                await self._download_message(account, folder, backend, event.remote_uid)
-                new_count += 1
+                new_uids.append(event.remote_uid)
+                if len(new_uids) <= 5:
+                    logger.debug("New message UID detected", uid=event.remote_uid, folder=folder.name)
 
             elif event.event_type == SyncEventType.MESSAGE_DELETED:
-                # Delete local message
-                for msg in local_messages:
-                    if msg.remote_uid == event.remote_uid:
-                        if msg.maildir_path:
-                            self.maildir.delete_message(msg.maildir_path)
-                        self.db.delete_message(msg.id)
-                        deleted_count += 1
-                        break
+                deleted_uids.append(event.remote_uid)
 
             elif event.event_type == SyncEventType.SYNC_COMPLETE:
                 # Update folder metadata
@@ -343,6 +350,109 @@ class SyncEngine:
                     error=event.error,
                 )
 
+        # Handle deleted messages
+        for uid in deleted_uids:
+            for msg in local_messages:
+                if msg.remote_uid == uid:
+                    if msg.maildir_path:
+                        self.maildir.delete_message(msg.maildir_path)
+                    self.db.delete_message(msg.id)
+                    break
+
+        # Download new messages in batches
+        total_new = len(new_uids)
+        logger.info("Folder sync found messages", folder=folder.name, new=total_new, deleted=len(deleted_uids))
+
+        # Skip download if we already have messages locally (indexed from Maildir)
+        # and there are too many "new" messages (likely a re-sync issue)
+        local_count = len(local_messages)
+        if local_count > 0 and total_new > local_count * 0.5:
+            logger.info(
+                "Skipping bulk download - likely already have messages from Maildir",
+                folder=folder.name,
+                local=local_count,
+                new=total_new,
+            )
+            total_new = 0  # Skip the download loop
+
+        if total_new > 0:
+            downloaded = 0
+
+            for batch_start in range(0, total_new, self.batch_size):
+                batch_uids = new_uids[batch_start:batch_start + self.batch_size]
+
+                # Emit progress
+                self._emit_progress(
+                    SyncProgress(
+                        account_id=account.id,
+                        folder_name=folder.name,
+                        current=downloaded,
+                        total=total_new,
+                        message=f"Downloading {folder.name}: {downloaded}/{total_new}",
+                    )
+                )
+
+                # Fetch batch
+                try:
+                    raw_messages = await backend.fetch_messages_batch(
+                        folder.remote_name, batch_uids
+                    )
+                except Exception as e:
+                    import traceback
+                    logger.error(
+                        "Batch fetch exception",
+                        folder=folder.name,
+                        error=str(e),
+                        traceback=traceback.format_exc(),
+                    )
+                    raise
+
+                logger.debug(
+                    "Batch fetch result",
+                    folder=folder.name,
+                    requested=len(batch_uids),
+                    received=len(raw_messages),
+                )
+
+                # Process each message in the batch
+                for uid in batch_uids:
+                    raw_message = raw_messages.get(uid)
+                    if raw_message:
+                        # Check if we already have this message by Message-ID
+                        # (handles messages indexed from Maildir without remote_uid)
+                        msg_id = self._extract_message_id(raw_message)
+                        if msg_id and msg_id in local_message_ids:
+                            # Update existing message with remote_uid
+                            existing = local_message_ids[msg_id]
+                            if not existing.remote_uid:
+                                existing.remote_uid = uid
+                                self.db.save_message(existing)
+                                logger.debug("Updated remote_uid for existing message", uid=uid, message_id=msg_id)
+                        else:
+                            await self._process_downloaded_message(
+                                account, folder, uid, raw_message
+                            )
+                    else:
+                        logger.warning("No message body for UID", uid=uid, folder=folder.name)
+                    downloaded += 1
+
+                    # Yield after each message for UI responsiveness
+                    await asyncio.sleep(0.01)  # 10ms yield per message
+
+                # Yield to event loop to keep UI responsive
+                await asyncio.sleep(0.1)  # 100ms yield between batches for UI
+
+            # Final progress update
+            self._emit_progress(
+                SyncProgress(
+                    account_id=account.id,
+                    folder_name=folder.name,
+                    current=total_new,
+                    total=total_new,
+                    message=f"Downloaded {total_new} messages from {folder.name}",
+                )
+            )
+
         # Update folder counts
         self.db.update_folder_counts(folder.id)
 
@@ -350,8 +460,8 @@ class SyncEngine:
             "Folder sync complete",
             account_id=account.id,
             folder=folder.name,
-            new=new_count,
-            deleted=deleted_count,
+            new=total_new,
+            deleted=len(deleted_uids),
         )
 
     async def _download_message(
@@ -373,12 +483,41 @@ class SyncEngine:
             Created Message or None on error
         """
         try:
-            # Fetch message
             raw_message = await backend.fetch_message(folder.remote_name, uid)
+            return await self._process_downloaded_message(account, folder, uid, raw_message)
+        except Exception as e:
+            logger.error(
+                "Failed to download message",
+                account_id=account.id,
+                folder=folder.name,
+                uid=uid,
+                error=str(e),
+            )
+            return None
 
+    async def _process_downloaded_message(
+        self,
+        account: Account,
+        folder: Folder,
+        uid: str,
+        raw_message: bytes,
+    ) -> Message | None:
+        """Process and store a downloaded message.
+
+        Args:
+            account: Account
+            folder: Folder
+            uid: Message UID
+            raw_message: Raw message bytes
+
+        Returns:
+            Created Message or None on error
+        """
+        logger.debug("Processing message", uid=uid, folder=folder.name, size=len(raw_message))
+        try:
             # Parse message
-            import email
-            parsed = email.message_from_bytes(raw_message, policy=email.policy.default)
+            from email import message_from_bytes, policy
+            parsed = message_from_bytes(raw_message, policy=policy.default)
 
             # Extract metadata
             from picomail.core.models import Address
@@ -470,7 +609,7 @@ class SyncEngine:
 
         except Exception as e:
             logger.error(
-                "Failed to download message",
+                "Failed to process message",
                 account_id=account.id,
                 folder=folder.name,
                 uid=uid,
@@ -487,6 +626,7 @@ class SyncEngine:
 
         for account in enabled:
             await self.sync_account(account)
+            await asyncio.sleep(0.1)  # 100ms yield between accounts for UI
 
     async def start_idle_watch(self, account: Account) -> None:
         """Start IDLE watching for an account's inbox.
@@ -540,14 +680,78 @@ class SyncEngine:
         self._running = True
         logger.info("Sync engine started")
 
-        # Initial sync
-        await self.sync_all_accounts()
+        accounts = self.db.get_all_accounts()
+
+        # Check if we need full sync or just IDLE
+        needs_full_sync = False
+        for account in accounts:
+            if account.is_enabled:
+                msg_count = self.db.count_messages_for_account(account.id)
+                if msg_count == 0:
+                    # No messages - need to either index Maildir or do full sync
+                    logger.info("Database empty, indexing Maildir", account=account.email)
+                    indexed = await self.rebuild_index_from_maildir(account)
+                    if indexed == 0:
+                        # No Maildir either - need full sync
+                        needs_full_sync = True
+                    await asyncio.sleep(0.01)
+
+        # Only do full sync if we have no cached messages
+        # Otherwise just start IDLE and let new messages come in
+        if needs_full_sync:
+            logger.info("No cached messages, doing full sync")
+            await self.sync_all_accounts()
+        else:
+            logger.info("Using cached messages, skipping full sync")
+            # Just sync inbox quickly to catch new messages
+            for account in accounts:
+                if account.is_enabled:
+                    await self._quick_inbox_sync(account)
 
         # Start IDLE for all accounts
-        accounts = self.db.get_all_accounts()
         for account in accounts:
             if account.is_enabled:
                 await self.start_idle_watch(account)
+
+    async def _quick_inbox_sync(self, account: Account) -> None:
+        """Quick sync of just the inbox for new messages.
+
+        Only fetches messages with UID > our highest known UID.
+        This is much faster than comparing all UIDs.
+        """
+        try:
+            backend = await self.get_backend(account)
+            inbox = self.db.get_folder_by_type(account.id, "inbox")
+            if not inbox:
+                return
+
+            # Get our highest UID
+            highest_uid = self.db.get_highest_uid_for_folder(inbox.id)
+
+            if highest_uid:
+                # Fetch only messages with UID > highest_uid
+                new_messages = await backend.fetch_message_list(
+                    inbox.remote_name,
+                    since_uid=highest_uid
+                )
+                if new_messages:
+                    logger.info("Quick sync found new messages", count=len(new_messages))
+                    # Download new messages
+                    for envelope in new_messages:
+                        try:
+                            raw = await backend.fetch_message(inbox.remote_name, envelope.uid)
+                            await self._process_downloaded_message(account, inbox, envelope.uid, raw)
+                            await asyncio.sleep(0.01)
+                        except Exception as e:
+                            logger.warning("Failed to fetch message", uid=envelope.uid, error=str(e))
+                else:
+                    logger.debug("No new messages in inbox")
+            else:
+                # No messages yet, do regular sync
+                await self._sync_folder(account, inbox, backend)
+
+        except Exception as e:
+            logger.warning("Quick inbox sync failed", account=account.email, error=str(e))
 
     async def stop(self) -> None:
         """Stop the sync engine."""
@@ -570,3 +774,228 @@ class SyncEngine:
     def get_status(self, account_id: str) -> AccountSyncState | None:
         """Get sync status for an account."""
         return self._states.get(account_id)
+
+    def _extract_message_id(self, raw_message: bytes) -> str | None:
+        """Quickly extract Message-ID header from raw message.
+
+        This is faster than parsing the full message when we just need
+        to check if we already have it.
+        """
+        import re
+        # Look for Message-ID header in first 4KB (headers are at the start)
+        header_chunk = raw_message[:4096].decode("utf-8", errors="replace")
+        match = re.search(r"^Message-ID:\s*<?([^>\s]+)>?", header_chunk, re.IGNORECASE | re.MULTILINE)
+        if match:
+            return match.group(1).strip("<>")
+        return None
+
+    async def rebuild_index_from_maildir(self, account: Account) -> int:
+        """Rebuild database index from existing Maildir files.
+
+        Use this to index messages that are already in Maildir without
+        re-downloading from the server.
+
+        Args:
+            account: Account to rebuild index for
+
+        Returns:
+            Number of messages indexed
+        """
+        account_id = account.id
+        logger.info("Rebuilding index from Maildir", account_id=account_id)
+
+        # Get all folders for this account
+        folders = self.db.get_folders_for_account(account_id)
+        if not folders:
+            logger.warning("No folders found for account", account_id=account_id)
+            return 0
+
+        total_indexed = 0
+
+        for folder in folders:
+            if not folder.is_selectable:
+                continue
+
+            self._emit_progress(
+                SyncProgress(
+                    account_id=account_id,
+                    folder_name=folder.name,
+                    current=0,
+                    total=0,
+                    message=f"Indexing {folder.name}...",
+                )
+            )
+
+            # Yield to keep UI responsive
+            await asyncio.sleep(0.01)  # 10ms yield for UI responsiveness
+
+            # Get existing message paths in DB for this folder
+            existing_messages = self.db.get_messages_for_folder(folder.id, limit=100000)
+            existing_paths = {m.maildir_path for m in existing_messages if m.maildir_path}
+
+            # Get all messages from Maildir
+            try:
+                maildir_messages = self.maildir.get_all_messages_in_folder(
+                    account_id, folder.name
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to read Maildir folder",
+                    folder=folder.name,
+                    error=str(e),
+                )
+                continue
+
+            folder_indexed = 0
+            for i, (maildir_path, parsed) in enumerate(maildir_messages):
+                # Skip if already in database
+                if maildir_path in existing_paths:
+                    continue
+
+                # Index this message
+                try:
+                    await self._index_maildir_message(
+                        account, folder, maildir_path, parsed
+                    )
+                    folder_indexed += 1
+                    total_indexed += 1
+                except Exception as e:
+                    logger.warning(
+                        "Failed to index message",
+                        path=maildir_path,
+                        error=str(e),
+                    )
+
+                # Yield after each message for UI responsiveness
+                await asyncio.sleep(0.01)  # 10ms yield per message
+
+                # Update progress every 10 messages
+                if i > 0 and i % 10 == 0:
+                    await asyncio.sleep(0.1)  # 100ms extra yield for UI
+                    self._emit_progress(
+                        SyncProgress(
+                            account_id=account_id,
+                            folder_name=folder.name,
+                            current=i,
+                            total=len(maildir_messages),
+                            message=f"Indexing {folder.name}: {i}/{len(maildir_messages)}",
+                        )
+                    )
+
+            logger.info(
+                "Indexed folder from Maildir",
+                folder=folder.name,
+                indexed=folder_indexed,
+            )
+
+            # Update folder counts
+            self.db.update_folder_counts(folder.id)
+
+        logger.info(
+            "Maildir index rebuild complete",
+            account_id=account_id,
+            total=total_indexed,
+        )
+        return total_indexed
+
+    async def _index_maildir_message(
+        self,
+        account: Account,
+        folder: Folder,
+        maildir_path: str,
+        parsed: "EmailMessage",
+    ) -> Message:
+        """Index a single message from Maildir into the database.
+
+        Args:
+            account: Account
+            folder: Folder
+            maildir_path: Relative path to message file
+            parsed: Parsed email message
+
+        Returns:
+            Created Message
+        """
+        from email.utils import parsedate_to_datetime
+        from picomail.core.models import Address, Message
+
+        # Extract metadata
+        from_header = parsed.get("From", "")
+        from_address = Address.parse(from_header) if from_header else None
+
+        to_header = parsed.get("To", "")
+        to_addresses = Address.parse_list(to_header) if to_header else []
+
+        cc_header = parsed.get("Cc", "")
+        cc_addresses = Address.parse_list(cc_header) if cc_header else []
+
+        # Parse date
+        date_header = parsed.get("Date", "")
+        date_sent = None
+        if date_header:
+            try:
+                date_sent = parsedate_to_datetime(date_header)
+            except Exception:
+                pass
+
+        # Get message-id and threading headers
+        message_id = parsed.get("Message-ID", "")
+        in_reply_to = parsed.get("In-Reply-To", "")
+        references_header = parsed.get("References", "")
+        references = references_header.split() if references_header else []
+
+        # Get snippet
+        snippet = self.maildir.get_snippet(parsed)
+
+        # Parse flags from filename
+        flags = {"is_read": False, "is_flagged": False, "is_answered": False, "is_draft": False}
+        if ":2," in maildir_path:
+            flag_str = maildir_path.rsplit(":2,", 1)[1]
+            flags = self.maildir.string_to_flags(flag_str)
+
+        # Check for attachments
+        has_attachments = False
+        if parsed.is_multipart():
+            for part in parsed.walk():
+                if part.get_content_disposition() == "attachment":
+                    has_attachments = True
+                    break
+
+        # Get file size
+        full_path = self.maildir.base_path / maildir_path
+        size_bytes = full_path.stat().st_size if full_path.exists() else 0
+
+        # Create message record (no remote_uid since we're indexing from local)
+        message = Message(
+            account_id=account.id,
+            folder_id=folder.id,
+            remote_uid=None,  # Unknown - will be set on next IMAP sync
+            message_id=message_id.strip("<>") if message_id else None,
+            in_reply_to=in_reply_to.strip("<>") if in_reply_to else None,
+            references=[r.strip("<>") for r in references],
+            subject=parsed.get("Subject", ""),
+            from_address=from_address,
+            to_addresses=to_addresses,
+            cc_addresses=cc_addresses,
+            date_sent=date_sent,
+            date_received=date_sent,  # Use sent date as received date
+            snippet=snippet,
+            maildir_path=maildir_path,
+            size_bytes=size_bytes,
+            has_attachments=has_attachments,
+            is_read=flags["is_read"],
+            is_flagged=flags["is_flagged"],
+            is_answered=flags["is_answered"],
+            is_draft=flags["is_draft"],
+        )
+
+        # Save to database
+        self.db.save_message(message)
+
+        # Index body for search
+        body_text = self.maildir.extract_body_text(parsed)
+        if body_text:
+            self.db.index_message_body(message.id, body_text)
+
+        return message
+

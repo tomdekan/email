@@ -318,7 +318,6 @@ class ComposeWindow(QMainWindow):
         """Handle cursor position change."""
         self.cursor_label.setText(self.editor.get_cursor_info())
 
-    @Slot()
     def _update_preview(self) -> None:
         """Update the HTML preview from markdown."""
         markdown_text = self.editor.toPlainText()

@@ -186,3 +186,67 @@ class CredentialManager:
     def delete_all(self) -> bool:
         """Delete all credentials for this account."""
         return delete_all_credentials(self.account_id)
+
+
+# -------------------- LanguageTool Credentials --------------------
+
+LANGUAGETOOL_SERVICE = f"{SERVICE_PREFIX}.languagetool"
+
+
+def save_languagetool_credentials(email: str, api_key: str) -> bool:
+    """Save LanguageTool API credentials to the keychain.
+
+    Args:
+        email: LanguageTool account email
+        api_key: LanguageTool API key
+
+    Returns:
+        True if successful
+    """
+    try:
+        keyring.set_password(LANGUAGETOOL_SERVICE, "email", email)
+        keyring.set_password(LANGUAGETOOL_SERVICE, "api_key", api_key)
+        logger.debug("Saved LanguageTool credentials to keychain")
+        return True
+    except Exception as e:
+        logger.error("Failed to save LanguageTool credentials", error=str(e))
+        return False
+
+
+def get_languagetool_credentials() -> tuple[str | None, str | None]:
+    """Retrieve LanguageTool API credentials from the keychain.
+
+    Returns:
+        Tuple of (email, api_key), or (None, None) if not found
+    """
+    try:
+        email = keyring.get_password(LANGUAGETOOL_SERVICE, "email")
+        api_key = keyring.get_password(LANGUAGETOOL_SERVICE, "api_key")
+        if email and api_key:
+            logger.debug("Retrieved LanguageTool credentials from keychain")
+        return email, api_key
+    except Exception as e:
+        logger.error("Failed to retrieve LanguageTool credentials", error=str(e))
+        return None, None
+
+
+def delete_languagetool_credentials() -> bool:
+    """Delete LanguageTool API credentials from the keychain.
+
+    Returns:
+        True if successful
+    """
+    try:
+        try:
+            keyring.delete_password(LANGUAGETOOL_SERVICE, "email")
+        except keyring.errors.PasswordDeleteError:
+            pass
+        try:
+            keyring.delete_password(LANGUAGETOOL_SERVICE, "api_key")
+        except keyring.errors.PasswordDeleteError:
+            pass
+        logger.debug("Deleted LanguageTool credentials from keychain")
+        return True
+    except Exception as e:
+        logger.error("Failed to delete LanguageTool credentials", error=str(e))
+        return False

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
+    QLabel,
+    QMenu,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -17,6 +21,16 @@ from PySide6.QtWidgets import (
 
 if TYPE_CHECKING:
     from picomail.core.models import Message
+
+
+class EmptyStateType(Enum):
+    """Types of empty states for the message list."""
+
+    NONE = auto()  # Not empty, showing messages
+    LOADING = auto()  # Loading messages
+    NO_MESSAGES = auto()  # Folder is empty
+    NO_SEARCH_RESULTS = auto()  # Search returned nothing
+    ALL_CAUGHT_UP = auto()  # Inbox is empty (celebratory)
 
 
 class MessageList(QWidget):
@@ -55,16 +69,32 @@ class MessageList(QWidget):
     compose_requested = Signal()
     search_requested = Signal()
 
+    # Context menu actions
+    show_in_finder_requested = Signal(object)  # Message
+    export_as_eml_requested = Signal(object)  # Message
+    copy_message_id_requested = Signal(object)  # Message
+
     # Column indices
     COL_FLAG = 0
     COL_FROM = 1
     COL_SUBJECT = 2
     COL_DATE = 3
 
+    # Sort keys for columns
+    SORT_KEYS = {
+        COL_FLAG: lambda m: (not m.is_flagged, m.date_received or m.date_sent or m.created_at),
+        COL_FROM: lambda m: (m.get_display_from().lower(), m.date_received or m.date_sent or m.created_at),
+        COL_SUBJECT: lambda m: ((m.subject or "").lower(), m.date_received or m.date_sent or m.created_at),
+        COL_DATE: lambda m: m.date_received or m.date_sent or m.created_at,
+    }
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
 
         self._messages: list[Message] = []
+        self._sort_column: int = self.COL_DATE
+        self._sort_ascending: bool = False  # Default: newest first
+        self._empty_state: EmptyStateType = EmptyStateType.NONE
         self._setup_ui()
         self._connect_signals()
 
@@ -73,10 +103,14 @@ class MessageList(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        # Create table
+        # Stacked widget to switch between table and empty/loading states
+        self.stack = QStackedWidget()
+        layout.addWidget(self.stack)
+
+        # Page 0: The message table
         self.table = QTableWidget()
         self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["", "From", "Subject", "Date"])
+        self.table.setHorizontalHeaderLabels(["★", "From", "Subject", "Date"])
 
         # Configure table appearance
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -93,6 +127,11 @@ class MessageList(QWidget):
         header.setSectionResizeMode(self.COL_SUBJECT, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(self.COL_DATE, QHeaderView.ResizeMode.Fixed)
 
+        # Enable sorting by clicking headers
+        header.setSortIndicatorShown(True)
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self._on_header_clicked)
+
         # Set column widths
         self.table.setColumnWidth(self.COL_FLAG, 30)
         self.table.setColumnWidth(self.COL_FROM, 180)
@@ -101,12 +140,105 @@ class MessageList(QWidget):
         # Set row height
         self.table.verticalHeader().setDefaultSectionSize(28)
 
-        layout.addWidget(self.table)
+        # Enable context menu
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_context_menu)
+
+        self.stack.addWidget(self.table)
+
+        # Page 1: Empty/Loading state
+        self.empty_widget = QWidget()
+        empty_layout = QVBoxLayout(self.empty_widget)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.empty_icon = QLabel()
+        self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_icon.setStyleSheet("font-size: 48px;")
+        empty_layout.addWidget(self.empty_icon)
+
+        self.empty_title = QLabel()
+        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_title.setStyleSheet("font-size: 18px; font-weight: bold; color: #333; margin-top: 16px;")
+        empty_layout.addWidget(self.empty_title)
+
+        self.empty_subtitle = QLabel()
+        self.empty_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_subtitle.setStyleSheet("font-size: 14px; color: #666; margin-top: 8px;")
+        self.empty_subtitle.setWordWrap(True)
+        empty_layout.addWidget(self.empty_subtitle)
+
+        self.stack.addWidget(self.empty_widget)
 
     def _connect_signals(self) -> None:
         """Connect widget signals."""
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.itemDoubleClicked.connect(self._on_double_clicked)
+
+    def _on_header_clicked(self, column: int) -> None:
+        """Handle column header click for sorting."""
+        if column == self._sort_column:
+            # Toggle sort direction
+            self._sort_ascending = not self._sort_ascending
+        else:
+            # New column, default to descending for date, ascending for others
+            self._sort_column = column
+            self._sort_ascending = column != self.COL_DATE
+
+        # Update sort indicator
+        order = Qt.SortOrder.AscendingOrder if self._sort_ascending else Qt.SortOrder.DescendingOrder
+        self.table.horizontalHeader().setSortIndicator(column, order)
+
+        # Re-sort and refresh
+        self._sort_messages()
+        self._refresh_table()
+
+    def _sort_messages(self) -> None:
+        """Sort messages by current sort column and direction."""
+        if not self._messages:
+            return
+
+        sort_key = self.SORT_KEYS.get(self._sort_column, self.SORT_KEYS[self.COL_DATE])
+        self._messages.sort(key=sort_key, reverse=not self._sort_ascending)
+
+    def show_loading(self) -> None:
+        """Show loading state."""
+        self._set_empty_state(EmptyStateType.LOADING)
+
+    def show_empty(self, state_type: EmptyStateType = EmptyStateType.NO_MESSAGES) -> None:
+        """Show empty state with appropriate message.
+
+        Args:
+            state_type: Type of empty state to show
+        """
+        self._set_empty_state(state_type)
+
+    def _set_empty_state(self, state_type: EmptyStateType) -> None:
+        """Set the empty state display."""
+        self._empty_state = state_type
+
+        if state_type == EmptyStateType.NONE:
+            self.stack.setCurrentIndex(0)
+            return
+
+        # Configure empty state content based on type
+        if state_type == EmptyStateType.LOADING:
+            self.empty_icon.setText("⏳")
+            self.empty_title.setText("Loading messages...")
+            self.empty_subtitle.setText("Please wait")
+        elif state_type == EmptyStateType.NO_MESSAGES:
+            self.empty_icon.setText("📭")
+            self.empty_title.setText("No messages")
+            self.empty_subtitle.setText("This folder is empty")
+        elif state_type == EmptyStateType.NO_SEARCH_RESULTS:
+            self.empty_icon.setText("🔍")
+            self.empty_title.setText("No results found")
+            self.empty_subtitle.setText("Try different search terms")
+        elif state_type == EmptyStateType.ALL_CAUGHT_UP:
+            self.empty_icon.setText("🎉")
+            self.empty_title.setText("All caught up!")
+            self.empty_subtitle.setText("No unread messages in your inbox")
+
+        self.stack.setCurrentIndex(1)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         """Handle vim-style keybindings."""
@@ -216,12 +348,18 @@ class MessageList(QWidget):
             self._update_row(self.table.currentRow(), message)
             # TODO: Emit signal to update database
 
-    def set_messages(self, messages: list[Message], preserve_selection: bool = False) -> None:
+    def set_messages(
+        self,
+        messages: list[Message],
+        preserve_selection: bool = False,
+        empty_state: EmptyStateType | None = None,
+    ) -> None:
         """Set the list of messages to display.
 
         Args:
             messages: List of messages to display
             preserve_selection: If True, try to keep the same message selected
+            empty_state: Type of empty state to show if messages is empty
         """
         # Remember current selection
         selected_id = None
@@ -230,7 +368,21 @@ class MessageList(QWidget):
             if current:
                 selected_id = current.id
 
-        self._messages = messages
+        self._messages = list(messages)  # Make a copy to avoid modifying original
+
+        # Handle empty list
+        if not self._messages:
+            if empty_state:
+                self._set_empty_state(empty_state)
+            else:
+                self._set_empty_state(EmptyStateType.NO_MESSAGES)
+            return
+
+        # Sort messages
+        self._sort_messages()
+
+        # Show table and refresh
+        self._set_empty_state(EmptyStateType.NONE)
         self._refresh_table(selected_id)
 
     def _refresh_table(self, preserve_message_id: str | None = None) -> None:
@@ -326,3 +478,69 @@ class MessageList(QWidget):
         row = self.table.currentRow()
         if 0 <= row < len(self._messages):
             self._populate_row(row, self._messages[row])
+
+    def _show_context_menu(self, position: QPoint) -> None:
+        """Show context menu for the message at the given position."""
+        # Get the item at the click position
+        item = self.table.itemAt(position)
+        if not item:
+            return
+
+        message = item.data(Qt.ItemDataRole.UserRole)
+        if not message:
+            return
+
+        # Select the row under the cursor
+        row = self.table.row(item)
+        self.table.selectRow(row)
+
+        # Create context menu
+        menu = QMenu(self)
+
+        # Reply actions
+        reply_action = menu.addAction("Reply")
+        reply_action.triggered.connect(lambda: self.reply_requested.emit(message))
+
+        reply_all_action = menu.addAction("Reply All")
+        reply_all_action.triggered.connect(lambda: self.reply_all_requested.emit(message))
+
+        forward_action = menu.addAction("Forward")
+        forward_action.triggered.connect(lambda: self.forward_requested.emit(message))
+
+        menu.addSeparator()
+
+        # Flag/star action
+        flag_text = "Remove Star" if message.is_flagged else "Add Star"
+        flag_action = menu.addAction(flag_text)
+        flag_action.triggered.connect(self._toggle_flag)
+
+        menu.addSeparator()
+
+        # Archive and delete
+        archive_action = menu.addAction("Archive")
+        archive_action.triggered.connect(lambda: self.archive_requested.emit(message))
+
+        delete_action = menu.addAction("Delete")
+        delete_action.triggered.connect(lambda: self.delete_requested.emit(message))
+
+        menu.addSeparator()
+
+        # File options
+        if message.maildir_path:
+            export_eml_action = menu.addAction("Export as .eml…")
+            export_eml_action.triggered.connect(
+                lambda: self.export_as_eml_requested.emit(message)
+            )
+
+            show_in_finder_action = menu.addAction("Show in Finder")
+            show_in_finder_action.triggered.connect(
+                lambda: self.show_in_finder_requested.emit(message)
+            )
+
+        copy_id_action = menu.addAction("Copy Message ID")
+        copy_id_action.triggered.connect(
+            lambda: self.copy_message_id_requested.emit(message)
+        )
+
+        # Show the menu at the cursor position
+        menu.exec(self.table.viewport().mapToGlobal(position))

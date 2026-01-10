@@ -220,6 +220,7 @@ class MessageView(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._current_message: Message | None = None
+        self._is_loading: bool = False
         self._setup_ui()
 
     def _setup_ui(self) -> None:
@@ -239,16 +240,53 @@ class MessageView(QWidget):
         )
         layout.addWidget(self.body)
 
+        # Loading state
+        self.loading_widget = QWidget()
+        loading_layout = QVBoxLayout(self.loading_widget)
+        loading_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        loading_icon = QLabel("⏳")
+        loading_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        loading_icon.setStyleSheet("font-size: 32px;")
+        loading_layout.addWidget(loading_icon)
+
+        loading_text = QLabel("Loading message...")
+        loading_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        loading_text.setStyleSheet("color: #666; font-size: 14px; margin-top: 8px;")
+        loading_layout.addWidget(loading_text)
+
+        layout.addWidget(self.loading_widget)
+
         # Empty state placeholder
-        self.empty_label = QLabel("Select a message to view")
-        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_label.setStyleSheet("color: gray; font-size: 16px;")
-        layout.addWidget(self.empty_label)
+        self.empty_widget = QWidget()
+        empty_layout = QVBoxLayout(self.empty_widget)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        empty_icon = QLabel("📧")
+        empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_icon.setStyleSheet("font-size: 48px;")
+        empty_layout.addWidget(empty_icon)
+
+        empty_title = QLabel("Select a message")
+        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_title.setStyleSheet("font-size: 16px; color: #666; margin-top: 12px;")
+        empty_layout.addWidget(empty_title)
+
+        layout.addWidget(self.empty_widget)
 
         # Initially show empty state
         self.header.hide()
         self.body.hide()
-        self.empty_label.show()
+        self.loading_widget.hide()
+        self.empty_widget.show()
+
+    def show_loading(self) -> None:
+        """Show loading state while message body is being fetched."""
+        self._is_loading = True
+        self.header.hide()
+        self.body.hide()
+        self.empty_widget.hide()
+        self.loading_widget.show()
 
     def set_message(self, message: Message | None) -> None:
         """Set the message to display.
@@ -257,14 +295,17 @@ class MessageView(QWidget):
             message: Message to display, or None to show empty state
         """
         self._current_message = message
+        self._is_loading = False
 
         if message is None:
             self.header.hide()
             self.body.hide()
-            self.empty_label.show()
+            self.loading_widget.hide()
+            self.empty_widget.show()
             return
 
-        self.empty_label.hide()
+        self.empty_widget.hide()
+        self.loading_widget.hide()
         self.header.show()
         self.body.show()
 
@@ -277,6 +318,10 @@ class MessageView(QWidget):
     def get_current_message(self) -> Message | None:
         """Get the currently displayed message."""
         return self._current_message
+
+    def is_loading(self) -> bool:
+        """Check if currently in loading state."""
+        return self._is_loading
 
     def clear(self) -> None:
         """Clear the message view."""

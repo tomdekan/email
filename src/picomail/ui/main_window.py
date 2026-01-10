@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QTimer, Qt, Signal, Slot
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
-    QHBoxLayout,
+    QApplication,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -29,7 +31,7 @@ from picomail.app import APP_NAME, APP_VERSION, get_data_dir, get_mail_dir
 from picomail.core.storage import Database, MaildirStorage
 from picomail.core.sync import SyncEngine, SyncProgress, SyncStatus
 from picomail.ui.widgets.folder_tree import FolderTree
-from picomail.ui.widgets.message_list import MessageList
+from picomail.ui.widgets.message_list import EmptyStateType, MessageList
 from picomail.ui.widgets.message_view import MessageView
 from picomail.utils.async_helper import run_async
 
@@ -165,8 +167,16 @@ class MainWindow(QMainWindow):
         # Tools menu
         tools_menu = menu_bar.addMenu("Tools")
 
+        languagetool_action = tools_menu.addAction("LanguageTool Settings...")
+        languagetool_action.triggered.connect(self._show_languagetool_settings)
+
+        tools_menu.addSeparator()
+
         rebuild_index_action = tools_menu.addAction("Rebuild Index from Maildir")
         rebuild_index_action.triggered.connect(self._rebuild_index_from_maildir)
+
+        migrate_eml_action = tools_menu.addAction("Add .eml Extension to Mail Files")
+        migrate_eml_action.triggered.connect(self._migrate_to_eml_extension)
 
         # Help menu
         help_menu = menu_bar.addMenu("Help")
@@ -176,6 +186,13 @@ class MainWindow(QMainWindow):
 
         reveal_data_action = help_menu.addAction("Reveal Data Folder in Finder")
         reveal_data_action.triggered.connect(self._reveal_data_folder)
+
+    def _show_languagetool_settings(self) -> None:
+        """Show LanguageTool settings dialog."""
+        from picomail.ui.dialogs.languagetool_settings import LanguageToolSettingsDialog
+
+        dialog = LanguageToolSettingsDialog(self)
+        dialog.exec()
 
     def _rebuild_index_from_maildir(self) -> None:
         """Rebuild database index from existing Maildir files."""
@@ -198,6 +215,24 @@ class MainWindow(QMainWindow):
             self._refresh_current_folder()
 
         run_async(rebuild_all())
+
+    def _migrate_to_eml_extension(self) -> None:
+        """Migrate Maildir files to have .eml extension."""
+        self.sync_label.setText("Migrating files to .eml extension...")
+
+        migrated, skipped = self.maildir.migrate_to_eml_extension()
+
+        if migrated > 0:
+            self.sync_label.setText(f"Migrated {migrated} files to .eml (skipped {skipped})")
+            # Rebuild index to update paths in database
+            QMessageBox.information(
+                self,
+                "Migration Complete",
+                f"Renamed {migrated} files to have .eml extension.\n\n"
+                f"Please run 'Rebuild Index from Maildir' to update the database paths.",
+            )
+        else:
+            self.sync_label.setText(f"No files to migrate ({skipped} already have .eml)")
 
     def _open_database_in_tableplus(self) -> None:
         """Open the database in TablePlus."""
@@ -320,6 +355,11 @@ class MainWindow(QMainWindow):
         self.message_list.message_selected.connect(self._on_message_selected)
         self.message_list.message_double_clicked.connect(self._on_message_double_clicked)
 
+        # Context menu actions
+        self.message_list.show_in_finder_requested.connect(self._on_show_in_finder)
+        self.message_list.export_as_eml_requested.connect(self._on_export_as_eml)
+        self.message_list.copy_message_id_requested.connect(self._on_copy_message_id)
+
         # Actions
         self.action_compose.triggered.connect(self._on_compose)
         self.action_reply.triggered.connect(self._on_reply)
@@ -401,13 +441,20 @@ class MainWindow(QMainWindow):
         if self._in_search_mode:
             return
 
+        # Show loading state while fetching
+        self.message_list.show_loading()
+
         if folder is None:
             # Unified inbox selected
             messages = self.db.get_unified_messages("inbox")
+            # Use celebratory empty state for empty inbox
+            empty_state = EmptyStateType.ALL_CAUGHT_UP
         else:
             messages = self.db.get_messages_for_folder(folder.id)
+            # Use standard empty state for other folders
+            empty_state = EmptyStateType.NO_MESSAGES
 
-        self.message_list.set_messages(messages)
+        self.message_list.set_messages(messages, empty_state=empty_state)
         self.folder_selected.emit(folder)
 
     @Slot(object)
@@ -418,9 +465,16 @@ class MainWindow(QMainWindow):
             self.message_selected.emit(None)
             return
 
-        # Load body from Maildir if needed (do this first, synchronously for now)
-        # The async approach was causing display issues
-        if message.maildir_path and not message.body_html and not message.body_text:
+        # Show loading state if body needs to be loaded
+        needs_body = message.maildir_path and not message.body_html and not message.body_text
+        if needs_body:
+            self.message_view.show_loading()
+            # Process events to show loading state before blocking parse
+            from PySide6.QtWidgets import QApplication
+            QApplication.processEvents()
+
+        # Load body from Maildir if needed
+        if needs_body:
             parsed = self.maildir.parse_message(message.maildir_path)
             if parsed:
                 message.body_text = self.maildir.extract_body_text(parsed)
@@ -684,6 +738,71 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.sync_label.setText(f"Move failed: {e}")
 
+    def _on_show_in_finder(self, message: Message) -> None:
+        """Open Finder and reveal the message file."""
+        if not message.maildir_path:
+            self.sync_label.setText("Message has no local file")
+            return
+
+        # Construct full path
+        full_path = self.maildir.base_path / message.maildir_path
+        if not full_path.exists():
+            self.sync_label.setText("Message file not found")
+            return
+
+        # Use macOS 'open -R' to reveal the file in Finder
+        subprocess.run(["open", "-R", str(full_path)], check=False)
+
+    def _on_export_as_eml(self, message: Message) -> None:
+        """Export the message as a .eml file to Downloads."""
+        if not message.maildir_path:
+            self.sync_label.setText("Message has no local file")
+            return
+
+        # Construct source path
+        source_path = self.maildir.base_path / message.maildir_path
+        if not source_path.exists():
+            self.sync_label.setText("Message file not found")
+            return
+
+        # Create a safe filename from subject
+        subject = message.subject or "no-subject"
+        # Remove characters that are invalid in filenames
+        safe_subject = "".join(c for c in subject if c not in r'<>:"/\|?*')
+        safe_subject = safe_subject[:50].strip()  # Limit length
+        if not safe_subject:
+            safe_subject = "message"
+
+        # Export to Downloads folder
+        downloads = Path.home() / "Downloads"
+        dest_path = downloads / f"{safe_subject}.eml"
+
+        # Handle duplicate filenames
+        counter = 1
+        while dest_path.exists():
+            dest_path = downloads / f"{safe_subject} ({counter}).eml"
+            counter += 1
+
+        try:
+            shutil.copy2(source_path, dest_path)
+            self.sync_label.setText(f"Exported to {dest_path.name}")
+            # Open Finder and select the exported file
+            subprocess.run(["open", "-R", str(dest_path)], check=False)
+        except OSError as e:
+            self.sync_label.setText(f"Export failed: {e}")
+
+    def _on_copy_message_id(self, message: Message) -> None:
+        """Copy the message ID to the clipboard."""
+        clipboard = QApplication.clipboard()
+        if clipboard and message.message_id:
+            clipboard.setText(message.message_id)
+            self.sync_label.setText("Message ID copied to clipboard")
+        elif clipboard and message.id:
+            clipboard.setText(message.id)
+            self.sync_label.setText("Message ID copied to clipboard")
+        else:
+            self.sync_label.setText("No message ID available")
+
     @Slot()
     def _on_refresh(self) -> None:
         """Refresh/sync all accounts."""
@@ -706,9 +825,16 @@ class MainWindow(QMainWindow):
 
         try:
             self._in_search_mode = True
+            self.message_list.show_loading()
             messages = self.db.search_messages(query)
-            self.message_list.set_messages(messages)
-            self.sync_label.setText(f"Search: {len(messages)} results for '{query}'")
+            self.message_list.set_messages(
+                messages,
+                empty_state=EmptyStateType.NO_SEARCH_RESULTS,
+            )
+            if messages:
+                self.sync_label.setText(f"Search: {len(messages)} results for '{query}'")
+            else:
+                self.sync_label.setText(f"No results for '{query}'")
         except Exception as e:
             self.sync_label.setText(f"Search failed: {e}")
 
@@ -724,9 +850,11 @@ class MainWindow(QMainWindow):
         current_folder = self.folder_tree.get_selected_folder()
         if current_folder:
             messages = self.db.get_messages_for_folder(current_folder.id)
+            empty_state = EmptyStateType.NO_MESSAGES
         else:
             messages = self.db.get_unified_messages("inbox")
-        self.message_list.set_messages(messages)
+            empty_state = EmptyStateType.ALL_CAUGHT_UP
+        self.message_list.set_messages(messages, empty_state=empty_state)
         self.sync_label.setText("Ready")
 
     @Slot()

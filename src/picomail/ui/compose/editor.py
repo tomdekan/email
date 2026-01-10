@@ -1,22 +1,32 @@
-"""Markdown editor with vim keybindings."""
+"""Markdown editor with vim keybindings and LanguageTool integration."""
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, Signal
+import aiohttp
+import structlog
+
+from PySide6.QtCore import Qt, Signal, QTimer, QPoint, QSize, QRect
 from PySide6.QtGui import (
     QColor,
     QFont,
     QKeyEvent,
+    QPainter,
+    QPen,
     QSyntaxHighlighter,
     QTextCharFormat,
+    QTextCursor,
     QTextDocument,
 )
-from PySide6.QtWidgets import QPlainTextEdit, QWidget
+from PySide6.QtWidgets import QPlainTextEdit, QWidget, QToolTip, QMenu, QTextEdit
 
-import re
+from picomail.utils.async_helper import run_async
+
+logger = structlog.get_logger()
 
 
 class VimMode(Enum):
@@ -26,6 +36,139 @@ class VimMode(Enum):
     INSERT = auto()
     VISUAL = auto()
     VISUAL_LINE = auto()
+
+
+@dataclass
+class LanguageToolError:
+    """Represents a LanguageTool error."""
+
+    offset: int
+    length: int
+    message: str
+    short_message: str
+    replacements: list[str]
+    rule_id: str
+    rule_category: str  # e.g., "TYPOS", "GRAMMAR", "STYLE"
+
+    @property
+    def is_spelling(self) -> bool:
+        """Check if this is a spelling error."""
+        return self.rule_category in ("TYPOS", "SPELLING")
+
+    @property
+    def end(self) -> int:
+        """Get the end offset."""
+        return self.offset + self.length
+
+
+class LanguageToolChecker:
+    """Client for LanguageTool cloud API.
+
+    Uses the LanguageTool API (api.languagetoolplus.com for premium,
+    api.languagetool.org for free tier) to check text for spelling
+    and grammar errors.
+    """
+
+    # API endpoints
+    FREE_API_URL = "https://api.languagetool.org/v2/check"
+    PREMIUM_API_URL = "https://api.languagetoolplus.com/v2/check"
+
+    def __init__(self) -> None:
+        self._email: str | None = None
+        self._api_key: str | None = None
+        self._available: bool | None = None
+        self._load_credentials()
+
+    def _load_credentials(self) -> None:
+        """Load credentials from keychain."""
+        from picomail.platform.keychain import get_languagetool_credentials
+        self._email, self._api_key = get_languagetool_credentials()
+
+    def reload_credentials(self) -> None:
+        """Reload credentials from keychain (call after settings change)."""
+        self._load_credentials()
+
+    @property
+    def has_credentials(self) -> bool:
+        """Check if API credentials are configured."""
+        return bool(self._email and self._api_key)
+
+    @property
+    def api_url(self) -> str:
+        """Get the appropriate API URL based on credentials."""
+        return self.PREMIUM_API_URL if self.has_credentials else self.FREE_API_URL
+
+    async def check_text(self, text: str, language: str = "auto") -> list[LanguageToolError]:
+        """Check text for errors using LanguageTool.
+
+        Args:
+            text: The text to check
+            language: Language code (e.g., "en-US") or "auto" for auto-detect
+
+        Returns:
+            List of LanguageToolError objects
+        """
+        if not text.strip():
+            return []
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                data = {
+                    "text": text,
+                    "language": language,
+                    "enabledOnly": "false",
+                }
+
+                # Add credentials if available (for premium API)
+                if self.has_credentials:
+                    data["username"] = self._email
+                    data["apiKey"] = self._api_key
+
+                async with session.post(
+                    self.api_url,
+                    data=data,
+                    timeout=aiohttp.ClientTimeout(total=10)
+                ) as resp:
+                    if resp.status == 401:
+                        logger.warning("LanguageTool API authentication failed - check credentials")
+                        return []
+                    if resp.status == 403:
+                        logger.warning("LanguageTool API access denied - may need premium subscription")
+                        return []
+                    if resp.status != 200:
+                        logger.warning("LanguageTool API error", status=resp.status)
+                        return []
+
+                    result = await resp.json()
+                    return self._parse_response(result)
+
+        except aiohttp.ClientConnectorError:
+            logger.debug("LanguageTool API not reachable")
+            self._available = False
+            return []
+        except Exception as e:
+            logger.warning("LanguageTool check failed", error=str(e))
+            return []
+
+    def _parse_response(self, response: dict) -> list[LanguageToolError]:
+        """Parse LanguageTool API response into error objects."""
+        errors = []
+
+        for match in response.get("matches", []):
+            replacements = [r["value"] for r in match.get("replacements", [])[:10]]
+            rule = match.get("rule", {})
+
+            errors.append(LanguageToolError(
+                offset=match["offset"],
+                length=match["length"],
+                message=match.get("message", ""),
+                short_message=match.get("shortMessage", ""),
+                replacements=replacements,
+                rule_id=rule.get("id", ""),
+                rule_category=rule.get("category", {}).get("id", ""),
+            ))
+
+        return errors
 
 
 class MarkdownHighlighter(QSyntaxHighlighter):
@@ -100,18 +243,90 @@ class MarkdownHighlighter(QSyntaxHighlighter):
                 self.setFormat(match.start(), match.end() - match.start(), fmt)
 
 
+class ErrorGutter(QWidget):
+    """Gutter widget showing error indicators for each line.
+
+    Displays colored markers in the left margin for lines containing
+    spelling or grammar errors, similar to IDE error gutters.
+    """
+
+    # Gutter width in pixels
+    GUTTER_WIDTH = 4
+
+    def __init__(self, editor: "MarkdownEditor") -> None:
+        super().__init__(editor)
+        self._editor = editor
+        self._error_lines: dict[int, str] = {}  # line_num -> error_type ("spelling" or "grammar")
+
+    def set_error_lines(self, error_lines: dict[int, str]) -> None:
+        """Set which lines have errors.
+
+        Args:
+            error_lines: Dict mapping line numbers to error type
+        """
+        self._error_lines = error_lines
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(self.GUTTER_WIDTH, 0)
+
+    def paintEvent(self, event) -> None:
+        """Paint error indicators in the gutter."""
+        painter = QPainter(self)
+
+        # Fill background
+        painter.fillRect(event.rect(), QColor("#2d2d2d"))
+
+        block = self._editor.firstVisibleBlock()
+        block_number = block.blockNumber()
+        top = int(self._editor.blockBoundingGeometry(block).translated(
+            self._editor.contentOffset()).top())
+        bottom = top + int(self._editor.blockBoundingRect(block).height())
+
+        while block.isValid() and top <= event.rect().bottom():
+            if block.isVisible() and bottom >= event.rect().top():
+                line_num = block_number
+
+                if line_num in self._error_lines:
+                    error_type = self._error_lines[line_num]
+
+                    # Choose color based on error type
+                    if error_type == "spelling":
+                        color = QColor("#ff4444")  # Red for spelling
+                    else:
+                        color = QColor("#ffaa00")  # Orange for grammar
+
+                    # Draw a colored bar for this line
+                    painter.fillRect(
+                        0, top,
+                        self.GUTTER_WIDTH, int(self._editor.blockBoundingRect(block).height()),
+                        color
+                    )
+
+            block = block.next()
+            top = bottom
+            bottom = top + int(self._editor.blockBoundingRect(block).height())
+            block_number += 1
+
+        painter.end()
+
+
 class MarkdownEditor(QPlainTextEdit):
-    """Markdown editor with vim keybindings.
+    """Markdown editor with vim keybindings and LanguageTool integration.
 
     Supports:
     - Markdown syntax highlighting
     - Vim normal/insert/visual modes
     - Common vim motions (hjkl, w, b, e, 0, $, gg, G)
     - Common vim operators (d, c, y, p)
+    - Inline spell/grammar checking via LanguageTool
     """
 
     mode_changed = Signal(VimMode)
     text_modified = Signal()
+
+    # Debounce delay for LanguageTool checks (milliseconds)
+    LT_CHECK_DELAY = 500
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -137,8 +352,56 @@ class MarkdownEditor(QPlainTextEdit):
         # Visual mode anchor
         self._visual_anchor = 0
 
+        # LanguageTool integration
+        self._lt_checker = LanguageToolChecker()
+        self._lt_errors: list[LanguageToolError] = []
+        self._lt_enabled = True
+        self._lt_check_timer = QTimer(self)
+        self._lt_check_timer.setSingleShot(True)
+        self._lt_check_timer.setInterval(self.LT_CHECK_DELAY)
+        self._lt_check_timer.timeout.connect(self._run_lt_check)
+        self._lt_last_text = ""
+
+        # Error gutter (IDE-style line indicators)
+        self._error_gutter = ErrorGutter(self)
+        self._update_gutter_geometry()
+
         # Connect signals
         self.textChanged.connect(self._on_text_changed)
+        self.blockCountChanged.connect(self._update_gutter_geometry)
+        self.updateRequest.connect(self._update_gutter)
+
+        # Enable mouse tracking for tooltips
+        self.setMouseTracking(True)
+
+        # Set up context menu
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+
+        # Enable accessibility for macOS assistive technologies
+        self.setAccessibleName("Message Body")
+        self.setAccessibleDescription("Email message composition area")
+
+    def _update_gutter_geometry(self) -> None:
+        """Update the gutter widget geometry."""
+        gutter_width = ErrorGutter.GUTTER_WIDTH
+        self.setViewportMargins(gutter_width, 0, 0, 0)
+        cr = self.contentsRect()
+        self._error_gutter.setGeometry(
+            QRect(cr.left(), cr.top(), gutter_width, cr.height())
+        )
+
+    def _update_gutter(self, rect: QRect, dy: int) -> None:
+        """Update gutter when editor scrolls or content changes."""
+        if dy:
+            self._error_gutter.scroll(0, dy)
+        else:
+            self._error_gutter.update(0, rect.y(), self._error_gutter.width(), rect.height())
+
+    def resizeEvent(self, event) -> None:
+        """Handle resize to update gutter geometry."""
+        super().resizeEvent(event)
+        self._update_gutter_geometry()
 
     @property
     def vim_enabled(self) -> bool:
@@ -167,6 +430,227 @@ class MarkdownEditor(QPlainTextEdit):
     def _on_text_changed(self) -> None:
         """Handle text changes."""
         self.text_modified.emit()
+
+        # Trigger LanguageTool check (debounced)
+        if self._lt_enabled:
+            self._lt_check_timer.start()
+
+    # -------------------- LanguageTool Integration --------------------
+
+    @property
+    def languagetool_enabled(self) -> bool:
+        """Check if LanguageTool checking is enabled."""
+        return self._lt_enabled
+
+    @languagetool_enabled.setter
+    def languagetool_enabled(self, value: bool) -> None:
+        """Enable or disable LanguageTool checking."""
+        self._lt_enabled = value
+        if not value:
+            self._lt_errors = []
+            self._update_lt_highlights()
+
+    def _run_lt_check(self) -> None:
+        """Run LanguageTool check (called by debounce timer)."""
+        text = self.toPlainText()
+
+        # Skip if text hasn't changed
+        if text == self._lt_last_text:
+            return
+
+        self._lt_last_text = text
+        run_async(self._do_lt_check(text))
+
+    async def _do_lt_check(self, text: str) -> None:
+        """Perform async LanguageTool check."""
+        errors = await self._lt_checker.check_text(text)
+
+        # Filter out errors in quoted text (lines starting with ">")
+        # This ignores spelling errors in earlier email threads
+        errors = self._filter_quoted_errors(text, errors)
+
+        self._lt_errors = errors
+        self._update_lt_highlights()
+
+    def _filter_quoted_errors(
+        self, text: str, errors: list[LanguageToolError]
+    ) -> list[LanguageToolError]:
+        """Filter out errors that occur in quoted text.
+
+        Quoted text is detected by lines starting with ">" (standard email quote format)
+        or lines that are part of forwarded message headers.
+        """
+        if not errors:
+            return errors
+
+        # Build a set of character positions that are in quoted text
+        quoted_ranges: list[tuple[int, int]] = []
+        lines = text.split("\n")
+        pos = 0
+
+        in_forwarded_header = False
+
+        for line in lines:
+            line_start = pos
+            line_end = pos + len(line)
+
+            # Detect quoted lines (start with ">")
+            is_quoted = line.lstrip().startswith(">")
+
+            # Detect forwarded message header block
+            if "---------- Forwarded message" in line or "-------- Original Message" in line:
+                in_forwarded_header = True
+            if in_forwarded_header and line.strip() == "":
+                in_forwarded_header = False
+
+            # Also skip "On ... wrote:" lines
+            is_attribution = " wrote:" in line and line.strip().startswith("On ")
+
+            if is_quoted or in_forwarded_header or is_attribution:
+                quoted_ranges.append((line_start, line_end))
+
+            pos = line_end + 1  # +1 for the newline
+
+        # Filter errors
+        def is_in_quoted(error: LanguageToolError) -> bool:
+            for start, end in quoted_ranges:
+                if start <= error.offset < end:
+                    return True
+            return False
+
+        return [e for e in errors if not is_in_quoted(e)]
+
+    def _update_lt_highlights(self) -> None:
+        """Update the error highlighting using extraSelections.
+
+        Styled like IDE error highlighting with:
+        - Colored gutter indicator for lines with errors
+        - Prominent underlines on the specific error words
+        """
+        selections = []
+        error_lines: dict[int, str] = {}  # line_num -> error_type
+
+        for error in self._lt_errors:
+            # Word-level underline highlight
+            selection = QTextEdit.ExtraSelection()
+
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(error.offset)
+            cursor.setPosition(error.offset + error.length, QTextCursor.MoveMode.KeepAnchor)
+            selection.cursor = cursor
+
+            # Track which line this error is on (spelling takes priority for gutter color)
+            line_num = cursor.block().blockNumber()
+            if line_num not in error_lines or error.is_spelling:
+                error_lines[line_num] = "spelling" if error.is_spelling else "grammar"
+
+            # Prominent underline styling
+            fmt = QTextCharFormat()
+            if error.is_spelling:
+                # Red for spelling errors
+                fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+                fmt.setUnderlineColor(QColor("#ff4444"))
+                fmt.setFontUnderline(True)
+            else:
+                # Orange for grammar/style warnings
+                fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+                fmt.setUnderlineColor(QColor("#ffaa00"))
+                fmt.setFontUnderline(True)
+
+            selection.format = fmt
+            selections.append(selection)
+
+        # Update gutter with error line indicators
+        self._error_gutter.set_error_lines(error_lines)
+
+        self.setExtraSelections(selections)
+
+    def _get_error_at_position(self, pos: int) -> LanguageToolError | None:
+        """Get the error at a given text position."""
+        for error in self._lt_errors:
+            if error.offset <= pos < error.end:
+                return error
+        return None
+
+    def _get_error_at_cursor(self, cursor: QTextCursor) -> LanguageToolError | None:
+        """Get the error at the cursor position."""
+        return self._get_error_at_position(cursor.position())
+
+    def mouseMoveEvent(self, event) -> None:
+        """Show tooltip for errors on hover."""
+        super().mouseMoveEvent(event)
+
+        if not self._lt_enabled or not self._lt_errors:
+            return
+
+        # Get position under mouse
+        cursor = self.cursorForPosition(event.pos())
+        pos = cursor.position()
+
+        error = self._get_error_at_position(pos)
+        if error:
+            # Build tooltip text
+            tooltip = error.message
+            if error.replacements:
+                suggestions = ", ".join(error.replacements[:5])
+                tooltip += f"\n\nSuggestions: {suggestions}"
+
+            QToolTip.showText(event.globalPos(), tooltip, self)
+        else:
+            QToolTip.hideText()
+
+    def _show_context_menu(self, pos: QPoint) -> None:
+        """Show context menu with spelling suggestions."""
+        cursor = self.cursorForPosition(pos)
+        error = self._get_error_at_cursor(cursor)
+
+        menu = QMenu(self)
+
+        if error and error.replacements:
+            # Add suggestions at the top
+            for replacement in error.replacements[:10]:
+                action = menu.addAction(replacement)
+                action.setData(("replace", error, replacement))
+                action.triggered.connect(
+                    lambda checked, r=replacement, e=error: self._apply_replacement(e, r)
+                )
+
+            menu.addSeparator()
+
+            # Add "Ignore" option
+            ignore_action = menu.addAction(f"Ignore '{self.toPlainText()[error.offset:error.end]}'")
+            ignore_action.triggered.connect(lambda: self._ignore_error(error))
+
+            menu.addSeparator()
+
+        # Add standard context menu actions
+        menu.addAction("Cut", self.cut, "Ctrl+X")
+        menu.addAction("Copy", self.copy, "Ctrl+C")
+        menu.addAction("Paste", self.paste, "Ctrl+V")
+        menu.addSeparator()
+        menu.addAction("Select All", self.selectAll, "Ctrl+A")
+
+        menu.exec(self.mapToGlobal(pos))
+
+    def _apply_replacement(self, error: LanguageToolError, replacement: str) -> None:
+        """Apply a spelling/grammar replacement."""
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(error.offset)
+        cursor.setPosition(error.offset + error.length, QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(replacement)
+
+        # Remove this error from the list (positions will be rechecked on next change)
+        if error in self._lt_errors:
+            self._lt_errors.remove(error)
+            self._update_lt_highlights()
+
+    def _ignore_error(self, error: LanguageToolError) -> None:
+        """Ignore an error (remove from current list)."""
+        if error in self._lt_errors:
+            self._lt_errors.remove(error)
+            self._update_lt_highlights()
+
+    # -------------------- Vim Keybindings --------------------
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         """Handle key press events with vim keybindings."""

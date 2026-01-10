@@ -91,12 +91,14 @@ class MaildirStorage:
     def generate_unique_name(self) -> str:
         """Generate a unique filename for a new message.
 
-        Uses the standard Maildir naming convention:
-        timestamp.pid_counter.hostname
+        Uses the standard Maildir naming convention with .eml extension:
+        timestamp.pid_counter.hostname.eml
+
+        The .eml extension allows double-clicking to open in Mail.app on macOS.
         """
         self._counter += 1
         timestamp = time.time()
-        return f"{timestamp:.6f}.{self._pid}_{self._counter}.{self._hostname}"
+        return f"{timestamp:.6f}.{self._pid}_{self._counter}.{self._hostname}.eml"
 
     def flags_to_string(
         self,
@@ -222,39 +224,48 @@ class MaildirStorage:
         return full_path.read_bytes()
 
     def _find_alternate_path(self, relative_path: str) -> str | None:
-        """Try to find message in alternate location (new <-> cur).
+        """Try to find message in alternate location.
 
-        When messages are marked read, they move from new/ to cur/.
-        This handles stale paths in the database.
+        Handles several cases:
+        - Messages moved between new/ and cur/ (read state changes)
+        - Old filenames without .eml migrated to have .eml extension
+        - Flag suffix changes
         """
         path = Path(relative_path)
         parts = list(path.parts)
+        filename = parts[-1] if parts else ""
 
-        # Find and swap new <-> cur
+        # Extract base name without flags
+        base_name = filename.split(":2,")[0] if ":2," in filename else filename
+
+        # Generate possible base names (with and without .eml)
+        possible_bases = []
+        if base_name.endswith(".eml"):
+            possible_bases.append(base_name)
+            possible_bases.append(base_name[:-4])  # without .eml
+        else:
+            possible_bases.append(base_name + ".eml")  # with .eml
+            possible_bases.append(base_name)
+
+        # Try both cur/ and new/ directories
         for i, part in enumerate(parts):
-            if part == "new":
-                parts[i] = "cur"
-                break
-            elif part == "cur":
-                parts[i] = "new"
+            if part in ("new", "cur"):
+                dir_index = i
                 break
         else:
             return None
 
-        # The filename might have flags appended in cur/
-        alt_base = self.base_path / Path(*parts)
+        for subdir in ("cur", "new"):
+            search_parts = parts.copy()
+            search_parts[dir_index] = subdir
+            parent = self.base_path / Path(*search_parts[:-1])
 
-        # First try exact match
-        if alt_base.exists():
-            return str(Path(*parts))
+            if not parent.exists():
+                continue
 
-        # Try with flag suffix pattern (filename:2,S etc)
-        parent = alt_base.parent
-        base_name = alt_base.name.split(":")[0]  # Remove any existing flags
-
-        if parent.exists():
             for f in parent.iterdir():
-                if f.name.startswith(base_name):
+                f_base = f.name.split(":2,")[0] if ":2," in f.name else f.name
+                if f_base in possible_bases:
                     return str(f.relative_to(self.base_path))
 
         return None
@@ -318,6 +329,7 @@ class MaildirStorage:
             return None
 
         # Parse current flags from filename
+        # Handle both old format (no .eml) and new format (with .eml)
         filename = full_path.name
         if ":2," in filename:
             base_name, current_flags = filename.rsplit(":2,", 1)
@@ -345,6 +357,9 @@ class MaildirStorage:
         else:
             new_dir = full_path.parent.parent / "new"
 
+        # Build new filename, preserving .eml extension position before flags
+        # Old files without .eml: name:2,S -> name:2,S (unchanged)
+        # New files with .eml: name.eml:2,S -> name.eml:2,S (extension before flags)
         new_filename = f"{base_name}:2,{new_flags}" if new_flags else base_name
         new_path = new_dir / new_filename
 
@@ -503,6 +518,60 @@ class MaildirStorage:
                     pass
 
         return None
+
+    def migrate_to_eml_extension(self) -> tuple[int, int]:
+        """Rename all existing messages to have .eml extension.
+
+        This makes files double-clickable to open in Mail.app on macOS.
+
+        Returns:
+            Tuple of (files_migrated, files_skipped)
+        """
+        migrated = 0
+        skipped = 0
+
+        for account_dir in self.base_path.iterdir():
+            if not account_dir.is_dir():
+                continue
+
+            for folder_dir in account_dir.iterdir():
+                if not folder_dir.is_dir():
+                    continue
+
+                for subdir in ("cur", "new"):
+                    subdir_path = folder_dir / subdir
+                    if not subdir_path.exists():
+                        continue
+
+                    for file_path in list(subdir_path.iterdir()):
+                        if not file_path.is_file():
+                            continue
+
+                        filename = file_path.name
+
+                        # Skip if already has .eml (before any :2, flags)
+                        base_part = filename.split(":2,")[0] if ":2," in filename else filename
+                        if base_part.endswith(".eml"):
+                            skipped += 1
+                            continue
+
+                        # Add .eml before the :2, flags if present
+                        if ":2," in filename:
+                            base_name, flags = filename.rsplit(":2,", 1)
+                            new_filename = f"{base_name}.eml:2,{flags}"
+                        else:
+                            new_filename = f"{filename}.eml"
+
+                        new_path = file_path.parent / new_filename
+                        try:
+                            file_path.rename(new_path)
+                            migrated += 1
+                            logger.debug("Migrated to .eml", old=filename, new=new_filename)
+                        except OSError as e:
+                            logger.warning("Failed to migrate", path=str(file_path), error=str(e))
+
+        logger.info("Migration complete", migrated=migrated, skipped=skipped)
+        return migrated, skipped
 
     def get_snippet(self, msg: EmailMessage, max_length: int = 200) -> str:
         """Extract a preview snippet from a message.

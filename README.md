@@ -36,7 +36,6 @@ picomail
 ```
 
 ## Development
-
 ```bash
 # Install with development dependencies
 pip install -e ".[dev]"

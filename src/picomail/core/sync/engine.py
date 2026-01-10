@@ -707,6 +707,8 @@ class SyncEngine:
             for account in accounts:
                 if account.is_enabled:
                     await self._quick_inbox_sync(account)
+                    # Emit IDLE status after quick sync
+                    self._emit_status_change(account.id, SyncStatus.IDLE)
 
         # Start IDLE for all accounts
         for account in accounts:

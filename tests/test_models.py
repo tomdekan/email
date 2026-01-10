@@ -553,4 +553,3 @@ class TestAttachmentDbRoundTrip:
         assert restored.content_id == original.content_id
         assert restored.is_inline == original.is_inline
         assert restored.storage_path == original.storage_path
-

@@ -390,10 +390,21 @@ class MainWindow(QMainWindow):
         self.message_list.message_selected.connect(self._on_message_selected)
         self.message_list.message_double_clicked.connect(self._on_message_double_clicked)
 
+        # Message list action signals (from keyboard shortcuts and context menu)
+        self.message_list.reply_requested.connect(self._on_reply_message)
+        self.message_list.reply_all_requested.connect(self._on_reply_all_message)
+        self.message_list.forward_requested.connect(self._on_forward_message)
+        self.message_list.archive_requested.connect(self._on_archive_message)
+        self.message_list.delete_requested.connect(self._on_delete_message)
+        self.message_list.junk_requested.connect(self._on_junk_message)
+
         # Context menu actions
         self.message_list.show_in_finder_requested.connect(self._on_show_in_finder)
         self.message_list.export_as_eml_requested.connect(self._on_export_as_eml)
         self.message_list.copy_message_id_requested.connect(self._on_copy_message_id)
+
+        # Flag changes
+        self.message_list.flag_toggled.connect(self._on_flag_toggled)
 
         # Actions
         self.action_compose.triggered.connect(self._on_compose)
@@ -546,24 +557,39 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_reply(self) -> None:
-        """Reply to selected message."""
+        """Reply to selected message (toolbar action)."""
         message = self.message_list.get_selected_message()
         if message:
             self._open_compose_reply(message, "reply")
 
+    @Slot(object)
+    def _on_reply_message(self, message: Message) -> None:
+        """Reply to specified message (from signal)."""
+        self._open_compose_reply(message, "reply")
+
     @Slot()
     def _on_reply_all(self) -> None:
-        """Reply all to selected message."""
+        """Reply all to selected message (toolbar action)."""
         message = self.message_list.get_selected_message()
         if message:
             self._open_compose_reply(message, "reply_all")
 
+    @Slot(object)
+    def _on_reply_all_message(self, message: Message) -> None:
+        """Reply all to specified message (from signal)."""
+        self._open_compose_reply(message, "reply_all")
+
     @Slot()
     def _on_forward(self) -> None:
-        """Forward selected message."""
+        """Forward selected message (toolbar action)."""
         message = self.message_list.get_selected_message()
         if message:
             self._open_compose_reply(message, "forward")
+
+    @Slot(object)
+    def _on_forward_message(self, message: Message) -> None:
+        """Forward specified message (from signal)."""
+        self._open_compose_reply(message, "forward")
 
     def _open_compose_reply(self, message: Message, mode: str) -> None:
         """Open compose window for reply/forward."""
@@ -696,21 +722,41 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_archive(self) -> None:
-        """Archive selected message."""
+        """Archive selected message (toolbar action)."""
         message = self.message_list.get_selected_message()
         if not message:
             return
 
         run_async(self._move_message_to_folder(message, "archive", show_toast=True))
 
+    @Slot(object)
+    def _on_archive_message(self, message: Message) -> None:
+        """Archive specified message (from signal)."""
+        run_async(self._move_message_to_folder(message, "archive", show_toast=True))
+
     @Slot()
     def _on_delete(self) -> None:
-        """Delete selected message."""
+        """Delete selected message (toolbar action)."""
         message = self.message_list.get_selected_message()
         if not message:
             return
 
         run_async(self._move_message_to_folder(message, "trash", show_toast=True))
+
+    @Slot(object)
+    def _on_delete_message(self, message: Message) -> None:
+        """Delete specified message (from signal)."""
+        run_async(self._move_message_to_folder(message, "trash", show_toast=True))
+
+    @Slot(object)
+    def _on_junk_message(self, message: Message) -> None:
+        """Move message to junk/spam folder (from signal)."""
+        run_async(self._move_message_to_folder(message, "spam", show_toast=True))
+
+    @Slot(object, bool)
+    def _on_flag_toggled(self, message: Message, is_flagged: bool) -> None:
+        """Handle flag toggle - persist to database."""
+        self.db.update_message_flags(message.id, is_flagged=is_flagged)
 
     async def _move_message_to_folder(
         self, message: Message, target_type: str, show_toast: bool = False
@@ -1069,7 +1115,11 @@ class MainWindow(QMainWindow):
             pass
 
     def _reload_folder_tree(self) -> None:
-        """Reload the folder tree from database."""
+        """Reload the folder tree from database, preserving current selection."""
+        # Remember current selection
+        current_folder = self.folder_tree.get_selected_folder()
+        current_folder_id = current_folder.id if current_folder else None
+
         # Clear and rebuild
         self.folder_tree.model.clear()
         self.folder_tree._setup_model()
@@ -1079,8 +1129,11 @@ class MainWindow(QMainWindow):
             folders = self.db.get_folders_for_account(account.id)
             self.folder_tree.add_account(account, folders)
 
-        # Re-select inbox to show messages
-        self.folder_tree.select_unified_inbox()
+        # Restore previous selection, or default to unified inbox
+        if current_folder_id:
+            self.folder_tree.select_folder(current_folder_id)
+        else:
+            self.folder_tree.select_unified_inbox()
 
     # -------------------- Undo Actions --------------------
 

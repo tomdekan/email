@@ -81,8 +81,12 @@ class MessageList(QWidget):
     forward_requested = Signal(object)  # Message
     archive_requested = Signal(object)  # Message
     delete_requested = Signal(object)  # Message
+    junk_requested = Signal(object)  # Message
     compose_requested = Signal()
     search_requested = Signal()
+
+    # Flag changes
+    flag_toggled = Signal(object, bool)  # Message, new_is_flagged
 
     # Context menu actions
     show_in_finder_requested = Signal(object)  # Message
@@ -274,14 +278,14 @@ class MessageList(QWidget):
         key = event.key()
         modifiers = event.modifiers()
 
-        # j/k - Move selection
-        if key == Qt.Key.Key_J:
+        # j/k/arrows - Move selection
+        if key in (Qt.Key.Key_J, Qt.Key.Key_Down):
             if modifiers & Qt.KeyboardModifier.ShiftModifier:
                 self._move_selection(1, mark_read=True)
             else:
                 self._move_selection(1)
             return
-        elif key == Qt.Key.Key_K:
+        elif key in (Qt.Key.Key_K, Qt.Key.Key_Up):
             if modifiers & Qt.KeyboardModifier.ShiftModifier:
                 self._move_selection(-1, mark_read=True)
             else:
@@ -375,7 +379,7 @@ class MessageList(QWidget):
         if message:
             message.is_flagged = not message.is_flagged
             self._update_row(self.table.currentRow(), message)
-            # TODO: Emit signal to update database
+            self.flag_toggled.emit(message, message.is_flagged)
 
     def set_messages(
         self,
@@ -545,12 +549,15 @@ class MessageList(QWidget):
 
         menu.addSeparator()
 
-        # Archive and delete
+        # Archive, delete, junk
         archive_action = menu.addAction("Archive")
         archive_action.triggered.connect(lambda: self.archive_requested.emit(message))
 
         delete_action = menu.addAction("Delete")
         delete_action.triggered.connect(lambda: self.delete_requested.emit(message))
+
+        junk_action = menu.addAction("Move to Junk")
+        junk_action.triggered.connect(lambda: self.junk_requested.emit(message))
 
         menu.addSeparator()
 

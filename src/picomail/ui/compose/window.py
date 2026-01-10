@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import email
+import email.encoders
+import email.mime.base
 import email.mime.multipart
 import email.mime.text
 import email.utils
+import mimetypes
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -647,29 +650,12 @@ class ComposeWindow(QMainWindow):
             html_content = f"<pre>{markdown_text}</pre>"
 
         # Create multipart message
-        msg = email.mime.multipart.MIMEMultipart("alternative")
+        # Build text/html alternative part
+        alt_part = email.mime.multipart.MIMEMultipart("alternative")
 
-        # Headers
-        msg["From"] = f"{account.name} <{account.email}>"
-        msg["To"] = self.to_field.text()
-        if self.cc_field.text():
-            msg["Cc"] = self.cc_field.text()
-        msg["Subject"] = self.subject_field.text()
-        msg["Date"] = email.utils.formatdate(localtime=True)
-        msg["Message-ID"] = email.utils.make_msgid(domain=account.email.split("@")[-1])
-
-        # Reply headers
-        if self._reply_to_message and self._reply_to_message.message_id:
-            msg["In-Reply-To"] = f"<{self._reply_to_message.message_id}>"
-            refs = self._reply_to_message.references or []
-            refs.append(self._reply_to_message.message_id)
-            msg["References"] = " ".join(f"<{r}>" for r in refs)
-
-        # Plain text part
         text_part = email.mime.text.MIMEText(markdown_text, "plain", "utf-8")
-        msg.attach(text_part)
+        alt_part.attach(text_part)
 
-        # HTML part with styling
         full_html = f"""
         <!DOCTYPE html>
         <html>
@@ -686,9 +672,49 @@ class ComposeWindow(QMainWindow):
         </html>
         """
         html_part = email.mime.text.MIMEText(full_html, "html", "utf-8")
-        msg.attach(html_part)
+        alt_part.attach(html_part)
 
-        # TODO: Handle attachments
+        # If attachments, wrap in mixed; otherwise use alternative directly
+        if self._attachments:
+            msg = email.mime.multipart.MIMEMultipart("mixed")
+            msg.attach(alt_part)
+
+            for attachment_path in self._attachments:
+                content_type, _ = mimetypes.guess_type(str(attachment_path))
+                if content_type is None:
+                    content_type = "application/octet-stream"
+                maintype, subtype = content_type.split("/", 1)
+
+                with open(attachment_path, "rb") as f:
+                    attachment_data = f.read()
+
+                attachment_part = email.mime.base.MIMEBase(maintype, subtype)
+                attachment_part.set_payload(attachment_data)
+                email.encoders.encode_base64(attachment_part)
+                attachment_part.add_header(
+                    "Content-Disposition",
+                    "attachment",
+                    filename=attachment_path.name,
+                )
+                msg.attach(attachment_part)
+        else:
+            msg = alt_part
+
+        # Headers
+        msg["From"] = f"{account.name} <{account.email}>"
+        msg["To"] = self.to_field.text()
+        if self.cc_field.text():
+            msg["Cc"] = self.cc_field.text()
+        msg["Subject"] = self.subject_field.text()
+        msg["Date"] = email.utils.formatdate(localtime=True)
+        msg["Message-ID"] = email.utils.make_msgid(domain=account.email.split("@")[-1])
+
+        # Reply headers
+        if self._reply_to_message and self._reply_to_message.message_id:
+            msg["In-Reply-To"] = f"<{self._reply_to_message.message_id}>"
+            refs = self._reply_to_message.references or []
+            refs.append(self._reply_to_message.message_id)
+            msg["References"] = " ".join(f"<{r}>" for r in refs)
 
         return msg.as_bytes()
 

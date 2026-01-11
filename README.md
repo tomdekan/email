@@ -2,11 +2,14 @@
 
 A macOS email client built with Python and PySide6.
 
+![PicoMail screenshot](docs/screenshot.png)
+
 ## Status
 
-**Working but unmaintained.** This project was largely coded with Claude (Anthropic's AI), and the core functionality works: IMAP sync, Gmail OAuth, compose, reply, archive, search, etc.
+This project was largely coded with Claude (Anthropic's AI), and the core functionality works: IMAP sync, Gmail OAuth, compose, reply, archive, search, etc.
 
 Some highlights that turned out well:
+
 - **LanguageTool integration** - spell/grammar checking with your own API key
 - **Cursor/external editor integration** - draft editing syncs bidirectionally with your editor
 - **Vim keybindings** - full vim-style navigation and compose editing
@@ -22,7 +25,7 @@ The app works, but requires polish. Smoothing out these edges would more time th
 
 ## Features
 
-- Blocking spell check before send (LanguageTool)
+- Inline spell and Grammer check with LanguageTool
 - Markdown compose with live HTML preview
 - Vim keybindings throughout (compose + navigation)
 - External editor support with two-way sync
@@ -34,7 +37,6 @@ The app works, but requires polish. Smoothing out these edges would more time th
 - Command palette (Cmd+K)
 - Undo send (configurable delay)
 - Draft auto-save on close
-- Native macOS notifications
 - Offline mode with sync-on-reconnect
 
 ## Installation
@@ -96,4 +98,3 @@ Backends
 ├── IMAPBackend: aioimaplib + SMTP
 └── GmailBackend: Google API with OAuth2
 ```
-

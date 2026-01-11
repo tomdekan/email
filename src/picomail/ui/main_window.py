@@ -38,7 +38,7 @@ from picomail.ui.widgets.toast import ToastManager
 from picomail.utils.async_helper import run_async
 
 if TYPE_CHECKING:
-    from picomail.core.models import Account, Folder, Message
+    from picomail.core.models import Account, Attachment, Folder, Message
 
 
 @dataclass
@@ -75,6 +75,7 @@ class MainWindow(QMainWindow):
         self._send_countdown = 0
         self._in_search_mode = False
         self._pending_undo: PendingUndo | None = None
+        self._was_online: bool | None = None  # For connection status tracking
 
         # Initialize storage
         self._init_storage()
@@ -164,10 +165,11 @@ class MainWindow(QMainWindow):
         self.action_refresh.setShortcut(QKeySequence("Ctrl+Shift+N"))
         self.action_refresh.setToolTip("Sync all accounts (Ctrl+Shift+N)")
 
-        # Command Palette
-        self.action_command_palette = QAction("Command Palette", self)
+        # Command Palette / Search (Ctrl+K)
+        self.action_command_palette = QAction("Search", self)
         self.action_command_palette.setShortcut(QKeySequence("Ctrl+K"))
-        self.action_command_palette.setToolTip("Open command palette (Ctrl+K)")
+        self.action_command_palette.setToolTip("Search messages (Ctrl+K)")
+        self.addAction(self.action_command_palette)  # Add to window for global shortcut
 
         # Add Account
         self.action_add_account = QAction("Add Account...", self)
@@ -306,7 +308,7 @@ class MainWindow(QMainWindow):
 
         # Search field
         self.search_field = QLineEdit()
-        self.search_field.setPlaceholderText("Search messages... (/)")
+        self.search_field.setPlaceholderText("Search messages... (⌘K)")
         self.search_field.setMaximumWidth(250)
         self.search_field.setClearButtonEnabled(True)
         self.search_field.returnPressed.connect(self._on_search)
@@ -349,6 +351,12 @@ class MainWindow(QMainWindow):
         """Create status bar."""
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
+
+        # Connection status indicator (leftmost)
+        self.connection_indicator = QLabel("●")
+        self.connection_indicator.setStyleSheet("color: #888; font-size: 12px;")
+        self.connection_indicator.setToolTip("Checking connection...")
+        self.status_bar.addWidget(self.connection_indicator)
 
         # Sync status
         self.sync_label = QLabel("Ready")
@@ -397,6 +405,7 @@ class MainWindow(QMainWindow):
         self.message_list.archive_requested.connect(self._on_archive_message)
         self.message_list.delete_requested.connect(self._on_delete_message)
         self.message_list.junk_requested.connect(self._on_junk_message)
+        self.message_list.goto_folder_requested.connect(self._on_goto_folder)
 
         # Context menu actions
         self.message_list.show_in_finder_requested.connect(self._on_show_in_finder)
@@ -420,6 +429,10 @@ class MainWindow(QMainWindow):
 
         # Clear search when folder changes
         self.search_field.textChanged.connect(self._on_search_text_changed)
+
+        # Attachment actions
+        self.message_view.attachment_download_requested.connect(self._on_attachment_download)
+        self.message_view.attachment_open_requested.connect(self._on_attachment_open)
 
     def _setup_keybindings(self) -> None:
         """Set up vim-style keybindings."""
@@ -478,14 +491,11 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_folder_selected(self, folder: Folder | None) -> None:
         """Handle folder selection."""
-        # Exit search mode when folder changes (unless search field has text)
-        if self._in_search_mode and not self.search_field.text().strip():
-            self._in_search_mode = False
-            self.sync_label.setText("Ready")
-
-        # Skip folder load if in active search mode
+        # Exit search mode when folder changes
         if self._in_search_mode:
-            return
+            self._in_search_mode = False
+            self.search_field.clear()
+            self.sync_label.setText("Ready")
 
         # Show loading state while fetching
         self.message_list.show_loading()
@@ -501,6 +511,11 @@ class MainWindow(QMainWindow):
             empty_state = EmptyStateType.NO_MESSAGES
 
         self.message_list.set_messages(messages, empty_state=empty_state)
+
+        # Hide message view placeholder when folder is empty
+        if not messages:
+            self.message_view.hide_placeholder()
+
         self.folder_selected.emit(folder)
 
     @Slot(object)
@@ -512,14 +527,27 @@ class MainWindow(QMainWindow):
             return
 
         # Load body from Maildir if needed
+        parsed_msg = None
         if message.maildir_path and not message.body_html and not message.body_text:
-            parsed = self.maildir.parse_message(message.maildir_path)
-            if parsed:
-                message.body_text = self.maildir.extract_body_text(parsed)
-                message.body_html = self.maildir.extract_body_html(parsed)
+            parsed_msg = self.maildir.parse_message(message.maildir_path)
+            if parsed_msg:
+                message.body_text = self.maildir.extract_body_text(parsed_msg)
+                message.body_html = self.maildir.extract_body_html(parsed_msg)
 
-        # Show message with body
-        self.message_view.set_message(message)
+        # Load attachments from database
+        attachments = self.db.get_attachments_for_message(message.id)
+
+        # Resolve cid: references in HTML to inline data URLs
+        if message.body_html and "cid:" in message.body_html:
+            if not parsed_msg and message.maildir_path:
+                parsed_msg = self.maildir.parse_message(message.maildir_path)
+            if parsed_msg:
+                message.body_html = self._resolve_cid_references(
+                    message.body_html, parsed_msg, attachments
+                )
+
+        # Show message with body and attachments
+        self.message_view.set_message(message, attachments)
         self.message_selected.emit(message)
 
         # Mark as read if not already
@@ -533,6 +561,52 @@ class MainWindow(QMainWindow):
                     message.maildir_path = new_path
                     self.db.update_message_path(message.id, new_path)
             self._update_unread_count()
+
+    def _resolve_cid_references(
+        self,
+        html: str,
+        parsed_msg: object,
+        attachments: list[Attachment],
+    ) -> str:
+        """Replace cid: references in HTML with inline base64 data URLs.
+
+        Args:
+            html: HTML body with cid: references
+            parsed_msg: Parsed email message from maildir
+            attachments: List of attachments with content_id info
+
+        Returns:
+            HTML with cid: URLs replaced by data: URLs
+        """
+        import base64
+        import re
+        from email.message import EmailMessage
+
+        if not isinstance(parsed_msg, EmailMessage):
+            return html
+
+        # Find all cid: references
+        cid_pattern = re.compile(r'(src|href)=["\']cid:([^"\']+)["\']', re.IGNORECASE)
+
+        def replace_cid(match: re.Match[str]) -> str:
+            attr = match.group(1)
+            content_id = match.group(2)
+
+            # Find attachment with this content_id
+            attachment = next((a for a in attachments if a.content_id == content_id), None)
+
+            if attachment:
+                # Extract content from parsed message
+                content = self.maildir.extract_attachment_content(parsed_msg, content_id=content_id)
+                if content:
+                    b64_data = base64.b64encode(content).decode("ascii")
+                    data_url = f"data:{attachment.content_type};base64,{b64_data}"
+                    return f'{attr}="{data_url}"'
+
+            # Fallback: keep original (broken) reference
+            return match.group(0)
+
+        return cid_pattern.sub(replace_cid, html)
 
     @Slot(object)
     def _on_message_double_clicked(self, message: Message) -> None:
@@ -753,6 +827,24 @@ class MainWindow(QMainWindow):
         """Move message to junk/spam folder (from signal)."""
         run_async(self._move_message_to_folder(message, "spam", show_toast=True))
 
+    @Slot(str)
+    def _on_goto_folder(self, folder_type: str) -> None:
+        """Navigate to a folder by type (gi, gs, gd, ga, gt commands)."""
+        # For unified inbox, pass None
+        if folder_type == "inbox":
+            self.folder_tree.select_unified_inbox()
+            return
+
+        # Find first folder of this type across all accounts
+        accounts = self.db.get_all_accounts()
+        for account in accounts:
+            folder = self.db.get_folder_by_type(account.id, folder_type)
+            if folder:
+                self.folder_tree.select_folder(folder.id)
+                return
+
+        self.sync_label.setText(f"No {folder_type} folder found")
+
     @Slot(object, bool)
     def _on_flag_toggled(self, message: Message, is_flagged: bool) -> None:
         """Handle flag toggle - persist to database."""
@@ -765,9 +857,11 @@ class MainWindow(QMainWindow):
 
         Args:
             message: Message to move
-            target_type: "archive" or "trash"
+            target_type: "archive" or "trash" or "spam"
             show_toast: Whether to show a toast notification with undo option
         """
+        from picomail.core.models import BackendType
+
         try:
             account = self.db.get_account(message.account_id)
             if not account:
@@ -781,9 +875,18 @@ class MainWindow(QMainWindow):
                 return
 
             # Find target folder
+            # For archive, try "archive" first, then "all" (Gmail's All Mail)
             target_folder = self.db.get_folder_by_type(account.id, target_type)
+            if not target_folder and target_type == "archive":
+                target_folder = self.db.get_folder_by_type(account.id, "all")
+
             if not target_folder:
                 self.sync_label.setText(f"No {target_type} folder found")
+                return
+
+            # Check if already in target folder
+            if source_folder.id == target_folder.id:
+                self.sync_label.setText(f"Already in {target_type}")
                 return
 
             # Store undo data before making changes
@@ -795,22 +898,28 @@ class MainWindow(QMainWindow):
                 message_subject=message.subject or "(no subject)",
             )
 
-            # Get backend and move on server
-            backend = await self.sync_engine.get_backend(account)
-            new_uid = await backend.move_message(
-                message.remote_uid,
-                source_folder.remote_name,
-                target_folder.remote_name,
-            )
+            # Move on server if message has remote_uid
+            if message.remote_uid:
+                backend = await self.sync_engine.get_backend(account)
 
-            # Update local storage
-            if message.maildir_path:
-                self.maildir.delete_message(message.maildir_path)
+                # Gmail archive: just remove inbox label (message stays in All Mail)
+                if account.backend_type == BackendType.GMAIL and target_type == "archive":
+                    await backend.archive_message(message.remote_uid, source_folder.remote_name)
+                else:
+                    await backend.move_message(
+                        message.remote_uid,
+                        source_folder.remote_name,
+                        target_folder.remote_name,
+                    )
 
-            # Update database - delete from old location
-            self.db.delete_message(message.id)
+            # Update local database - move message to new folder
+            self.db.update_message_folder(message.id, target_folder.id)
             self.db.update_folder_counts(source_folder.id)
             self.db.update_folder_counts(target_folder.id)
+
+            # Update local maildir storage
+            if message.maildir_path:
+                self.maildir.delete_message(message.maildir_path)
 
             # Refresh message list
             current_folder = self.folder_tree.get_selected_folder()
@@ -913,9 +1022,75 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_command_palette(self) -> None:
-        """Open command palette."""
-        # TODO: Implement command palette
-        self.sync_label.setText("Command palette not yet implemented")
+        """Open search overlay (Ctrl+K)."""
+        from picomail.ui.dialogs.search_dialog import SearchDialog
+
+        dialog = SearchDialog(self.db, self)
+        dialog.message_selected.connect(self._navigate_to_message)
+        dialog.exec()
+
+    def _navigate_to_message(self, message: Message) -> None:
+        """Navigate to a message from search results.
+
+        Shows the message in context: selects its folder, loads the folder's
+        messages, scrolls to and selects the message.
+        """
+        # Exit search mode
+        self._in_search_mode = False
+        self.search_field.clear()
+
+        # Get the folder for this message
+        folder = self.db.get_folder(message.folder_id)
+
+        if folder:
+            # Select folder in tree (visually, without triggering load)
+            self._select_folder_in_tree_silent(folder.id)
+
+            # Load messages for this folder
+            messages = self.db.get_messages_for_folder(folder.id)
+            self.message_list.set_messages(messages, empty_state=EmptyStateType.NO_MESSAGES)
+
+            # Find and select the target message
+            self._select_message_in_list(message.id)
+
+        # Show message in preview pane
+        self._on_message_selected(message)
+
+    def _select_folder_in_tree_silent(self, folder_id: str) -> None:
+        """Select folder in tree without emitting signals.
+
+        Used when we want to visually sync the folder tree but handle
+        message loading ourselves.
+        """
+        # Block signals to prevent triggering _on_folder_selected
+        self.folder_tree.tree.blockSignals(True)
+        try:
+            for row in range(self.folder_tree.model.rowCount()):
+                account_item = self.folder_tree.model.item(row)
+                if account_item.data(self.folder_tree.IS_UNIFIED_ROLE):
+                    continue
+
+                for child_row in range(account_item.rowCount()):
+                    folder_item = account_item.child(child_row)
+                    folder = folder_item.data(self.folder_tree.FOLDER_ROLE)
+                    if folder and folder.id == folder_id:
+                        self.folder_tree.tree.setCurrentIndex(folder_item.index())
+                        return
+        finally:
+            self.folder_tree.tree.blockSignals(False)
+
+    def _select_message_in_list(self, message_id: str) -> None:
+        """Select a specific message in the message list by ID."""
+        for row in range(self.message_list.table.rowCount()):
+            item = self.message_list.table.item(row, 0)
+            if item:
+                row_message = item.data(Qt.ItemDataRole.UserRole)
+                if row_message and row_message.id == message_id:
+                    self.message_list.table.selectRow(row)
+                    self.message_list.table.scrollToItem(
+                        item, self.message_list.table.ScrollHint.PositionAtCenter
+                    )
+                    return
 
     @Slot()
     def _on_search(self) -> None:
@@ -937,6 +1112,7 @@ class MainWindow(QMainWindow):
                 self.sync_label.setText(f"Search: {len(messages)} results for '{query}'")
             else:
                 self.sync_label.setText(f"No results for '{query}'")
+                self.message_view.hide_placeholder()
         except Exception as e:
             self.sync_label.setText(f"Search failed: {e}")
 
@@ -957,6 +1133,8 @@ class MainWindow(QMainWindow):
             messages = self.db.get_unified_messages("inbox")
             empty_state = EmptyStateType.ALL_CAUGHT_UP
         self.message_list.set_messages(messages, empty_state=empty_state)
+        if not messages:
+            self.message_view.hide_placeholder()
         self.sync_label.setText("Ready")
 
     @Slot()
@@ -1069,16 +1247,49 @@ class MainWindow(QMainWindow):
         if status == SyncStatus.IDLE:
             self.sync_label.setText("Ready")
             self.sync_progress.hide()
+            self._update_connection_indicator(is_online=True)
             self._reload_folder_tree()
             self._refresh_current_folder()
             self._update_unread_count()
         elif status == SyncStatus.SYNCING:
             self.sync_label.setText("Syncing...")
+            self._update_connection_indicator(is_online=True)
         elif status == SyncStatus.ERROR:
             self.sync_progress.hide()
             state = self.sync_engine.get_status(account_id)
             error = state.last_error if state else "Unknown error"
             self.sync_label.setText(f"Sync error: {error}")
+            # Check if error indicates offline state
+            is_offline = error and any(
+                keyword in error.lower()
+                for keyword in ["connection", "timeout", "refused", "unreachable", "network"]
+            )
+            if is_offline:
+                self._update_connection_indicator(is_online=False)
+            else:
+                self._update_connection_indicator(is_online=True, has_error=True)
+
+    def _update_connection_indicator(self, is_online: bool, has_error: bool = False) -> None:
+        """Update the connection status indicator in the status bar."""
+        # Track state changes for toast notifications
+        was_online = self._was_online
+        self._was_online = is_online
+
+        if is_online and not has_error:
+            self.connection_indicator.setStyleSheet("color: #4CAF50; font-size: 12px;")
+            self.connection_indicator.setToolTip("Connected")
+            # Show toast when coming back online (not on first check)
+            if was_online is False:
+                self._toast_manager.show_success("Connection restored")
+        elif is_online and has_error:
+            self.connection_indicator.setStyleSheet("color: #FF9800; font-size: 12px;")
+            self.connection_indicator.setToolTip("Connected (with errors)")
+        else:
+            self.connection_indicator.setStyleSheet("color: #F44336; font-size: 12px;")
+            self.connection_indicator.setToolTip("Offline - changes will sync when reconnected")
+            # Show toast on first offline detection (not repeatedly)
+            if was_online is not False:
+                self._toast_manager.show_warning("Connection lost - working offline")
 
     def _on_new_message_received(self, message: Message) -> None:
         """Handle new message notification."""
@@ -1145,11 +1356,9 @@ class MainWindow(QMainWindow):
         undo = self._pending_undo
         self._pending_undo = None
 
-        # Trigger a sync to fetch the message back from its new location
-        # This is simpler than trying to reverse the server move
-        self._toast_manager.show_info("Undoing... syncing to restore message")
+        async def do_undo() -> None:
+            from picomail.core.models import BackendType
 
-        async def do_undo():
             try:
                 # Get the folders involved
                 original_folder = self.db.get_folder(undo.original_folder_id)
@@ -1164,39 +1373,164 @@ class MainWindow(QMainWindow):
                     self._toast_manager.show_error("Could not restore: account not found")
                     return
 
-                # Get backend and move message back
-                backend = await self.sync_engine.get_backend(account)
+                # Find the message in the target folder (we moved it there, not deleted)
+                message = self.db.get_message(undo.message_id)
 
-                # We need to find the message in the target folder by syncing first
-                # Since the local message was deleted, we sync to get it back
-                await self.sync_engine.sync_folder(account, target_folder)
+                if not message:
+                    self._toast_manager.show_error("Could not restore: message not found")
+                    return
 
-                # Now find the message in the target folder (most recent with matching subject)
-                messages = self.db.get_messages_for_folder(target_folder.id)
-                restored_msg = None
-                for msg in messages:
-                    if msg.subject == undo.message_subject:
-                        restored_msg = msg
-                        break
+                # Move back on server if message has remote_uid
+                if message.remote_uid:
+                    backend = await self.sync_engine.get_backend(account)
 
-                if restored_msg:
-                    # Move it back to original folder
-                    await backend.move_message(
-                        restored_msg.remote_uid,
-                        target_folder.remote_name,
-                        original_folder.remote_name,
-                    )
-                    # Sync to update local state
-                    await self.sync_engine.sync_folder(account, original_folder)
-                    self._refresh_current_folder()
-                    self._toast_manager.show_success("Message restored")
-                else:
-                    self._toast_manager.show_warning("Could not find message to restore")
+                    # For Gmail archive undo: add back the inbox label
+                    if (
+                        account.backend_type == BackendType.GMAIL
+                        and undo.action == "archive"
+                    ):
+                        await backend.move_message(
+                            message.remote_uid,
+                            target_folder.remote_name,
+                            original_folder.remote_name,
+                        )
+                    else:
+                        await backend.move_message(
+                            message.remote_uid,
+                            target_folder.remote_name,
+                            original_folder.remote_name,
+                        )
+
+                # Update local database
+                self.db.update_message_folder(message.id, original_folder.id)
+                self.db.update_folder_counts(original_folder.id)
+                self.db.update_folder_counts(target_folder.id)
+
+                # Refresh UI
+                self._refresh_current_folder()
+                self._toast_manager.show_success("Message restored")
 
             except Exception as e:
                 self._toast_manager.show_error(f"Undo failed: {e}")
 
         run_async(do_undo())
+
+    # -------------------- Attachment Handling --------------------
+
+    def _on_attachment_download(self, attachment: Attachment) -> None:
+        """Download an attachment to the Downloads folder."""
+        message = self.message_view.get_current_message()
+        if not message or not message.maildir_path:
+            self._toast_manager.show_error("Cannot download: message not found")
+            return
+
+        # Extract attachment content from the raw message
+        parsed = self.maildir.parse_message(message.maildir_path)
+        if not parsed:
+            self._toast_manager.show_error("Cannot download: message file not found")
+            return
+
+        # Try to find by content_id first, then by part index
+        content = None
+        if attachment.content_id:
+            content = self.maildir.extract_attachment_content(
+                parsed, content_id=attachment.content_id
+            )
+
+        # If not found by content_id, extract all and find by filename
+        if content is None:
+            attachments_info = self.maildir.extract_attachments_info(parsed)
+            for info in attachments_info:
+                if info["filename"] == attachment.filename:
+                    part_idx = info["part_index"]
+                    content = self.maildir.extract_attachment_content(
+                        parsed, part_index=int(part_idx) if part_idx is not None else None
+                    )
+                    break
+
+        if content is None:
+            self._toast_manager.show_error("Cannot download: attachment not found in message")
+            return
+
+        # Generate safe filename
+        filename = attachment.filename or "attachment"
+        safe_filename = "".join(c for c in filename if c not in r'<>:"/\|?*')
+        if not safe_filename:
+            safe_filename = "attachment"
+
+        # Save to Downloads folder
+        downloads = Path.home() / "Downloads"
+        dest_path = downloads / safe_filename
+
+        # Handle duplicate filenames
+        counter = 1
+        base_name = dest_path.stem
+        extension = dest_path.suffix
+        while dest_path.exists():
+            dest_path = downloads / f"{base_name} ({counter}){extension}"
+            counter += 1
+
+        try:
+            dest_path.write_bytes(content)
+            self._toast_manager.show_success(f"Saved to {dest_path.name}")
+            # Reveal in Finder
+            subprocess.run(["open", "-R", str(dest_path)], check=False)
+        except OSError as e:
+            self._toast_manager.show_error(f"Download failed: {e}")
+
+    def _on_attachment_open(self, attachment: Attachment) -> None:
+        """Open an attachment with the system default application."""
+        message = self.message_view.get_current_message()
+        if not message or not message.maildir_path:
+            self._toast_manager.show_error("Cannot open: message not found")
+            return
+
+        # Extract attachment content from the raw message
+        parsed = self.maildir.parse_message(message.maildir_path)
+        if not parsed:
+            self._toast_manager.show_error("Cannot open: message file not found")
+            return
+
+        # Try to find by content_id first
+        content = None
+        if attachment.content_id:
+            content = self.maildir.extract_attachment_content(
+                parsed, content_id=attachment.content_id
+            )
+
+        # If not found by content_id, find by filename
+        if content is None:
+            attachments_info = self.maildir.extract_attachments_info(parsed)
+            for info in attachments_info:
+                if info["filename"] == attachment.filename:
+                    part_idx = info["part_index"]
+                    content = self.maildir.extract_attachment_content(
+                        parsed, part_index=int(part_idx) if part_idx is not None else None
+                    )
+                    break
+
+        if content is None:
+            self._toast_manager.show_error("Cannot open: attachment not found in message")
+            return
+
+        # Save to temp location and open
+        filename = attachment.filename or "attachment"
+        safe_filename = "".join(c for c in filename if c not in r'<>:"/\|?*')
+        if not safe_filename:
+            safe_filename = "attachment"
+
+        import tempfile
+
+        temp_dir = Path(tempfile.gettempdir()) / "picomail_attachments"
+        temp_dir.mkdir(exist_ok=True)
+        temp_path = temp_dir / safe_filename
+
+        try:
+            temp_path.write_bytes(content)
+            # Open with default application
+            subprocess.run(["open", str(temp_path)], check=False)
+        except OSError as e:
+            self._toast_manager.show_error(f"Failed to open: {e}")
 
     # -------------------- Window State Persistence --------------------
 

@@ -240,6 +240,19 @@ class AbstractBackend(ABC):
         """
         pass
 
+    async def archive_message(self, uid: str, from_folder: str) -> None:
+        """Archive a message (remove from inbox).
+
+        Default implementation moves to Archive folder. Gmail overrides
+        to just remove the inbox label.
+
+        Args:
+            uid: Message UID
+            from_folder: Source folder (typically INBOX)
+        """
+        # Default: move to Archive folder (IMAP servers)
+        await self.move_message(uid, from_folder, "Archive")
+
     @abstractmethod
     async def copy_message(
         self,

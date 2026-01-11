@@ -15,7 +15,7 @@ from picomail.backends.base import (
     SyncEvent,
     SyncEventType,
 )
-from picomail.core.models import Account, BackendType, Folder, FolderType, Message
+from picomail.core.models import Account, Attachment, BackendType, Folder, FolderType, Message
 from picomail.platform.keychain import CredentialManager
 
 if TYPE_CHECKING:
@@ -464,6 +464,34 @@ class SyncEngine:
             deleted=len(deleted_uids),
         )
 
+    def _save_attachments_for_message(
+        self, message: Message, parsed: "EmailMessage"
+    ) -> None:
+        """Extract and save attachment metadata for a message.
+
+        Args:
+            message: The saved message record
+            parsed: The parsed email message
+        """
+        attachments_info = self.maildir.extract_attachments_info(parsed)
+
+        for info in attachments_info:
+            attachment = Attachment(
+                message_id=message.id,
+                filename=str(info["filename"]) if info["filename"] else None,
+                content_type=str(info["content_type"]) if info["content_type"] else "application/octet-stream",
+                size_bytes=int(info["size_bytes"]) if info["size_bytes"] else 0,
+                content_id=str(info["content_id"]) if info["content_id"] else None,
+                is_inline=bool(info["is_inline"]),
+            )
+            self.db.save_attachment(attachment)
+
+        logger.debug(
+            "Saved attachments",
+            message_id=message.id,
+            count=len(attachments_info),
+        )
+
     async def _download_message(
         self,
         account: Account,
@@ -588,6 +616,9 @@ class SyncEngine:
 
             # Save to database
             self.db.save_message(message)
+
+            # Save attachment metadata (always try - inline images may not set has_attachments)
+            self._save_attachments_for_message(message, parsed)
 
             # Index body for search
             body_text = self.maildir.extract_body_text(parsed)
@@ -993,6 +1024,9 @@ class SyncEngine:
 
         # Save to database
         self.db.save_message(message)
+
+        # Save attachment metadata (always try - inline images may not set has_attachments)
+        self._save_attachments_for_message(message, parsed)
 
         # Index body for search
         body_text = self.maildir.extract_body_text(parsed)

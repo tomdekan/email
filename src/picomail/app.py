@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
+
+# Suppress Qt/Skia graphics backend warnings
+os.environ["QT_LOGGING_RULES"] = "*.debug=false;qt.qpa.*=false"
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

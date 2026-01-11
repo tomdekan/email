@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QKeyEvent
+from PySide6.QtGui import QFont, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -34,7 +34,7 @@ def _normalize_datetime(dt: datetime | None) -> float:
         return 0.0
     # If naive, assume UTC
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt.timestamp()
 
 
@@ -84,6 +84,7 @@ class MessageList(QWidget):
     junk_requested = Signal(object)  # Message
     compose_requested = Signal()
     search_requested = Signal()
+    goto_folder_requested = Signal(str)  # folder_type: "inbox", "sent", "drafts", "archive"
 
     # Flag changes
     flag_toggled = Signal(object, bool)  # Message, new_is_flagged
@@ -101,9 +102,18 @@ class MessageList(QWidget):
 
     # Sort keys for columns (using normalized datetimes for safe comparison)
     SORT_KEYS = {
-        COL_FLAG: lambda m: (not m.is_flagged, _normalize_datetime(m.date_received or m.date_sent or m.created_at)),
-        COL_FROM: lambda m: (m.get_display_from().lower(), _normalize_datetime(m.date_received or m.date_sent or m.created_at)),
-        COL_SUBJECT: lambda m: ((m.subject or "").lower(), _normalize_datetime(m.date_received or m.date_sent or m.created_at)),
+        COL_FLAG: lambda m: (
+            not m.is_flagged,
+            _normalize_datetime(m.date_received or m.date_sent or m.created_at),
+        ),
+        COL_FROM: lambda m: (
+            m.get_display_from().lower(),
+            _normalize_datetime(m.date_received or m.date_sent or m.created_at),
+        ),
+        COL_SUBJECT: lambda m: (
+            (m.subject or "").lower(),
+            _normalize_datetime(m.date_received or m.date_sent or m.created_at),
+        ),
         COL_DATE: lambda m: _normalize_datetime(m.date_received or m.date_sent or m.created_at),
     }
 
@@ -114,6 +124,7 @@ class MessageList(QWidget):
         self._sort_column: int = self.COL_DATE
         self._sort_ascending: bool = False  # Default: newest first
         self._empty_state: EmptyStateType = EmptyStateType.NONE
+        self._g_prefix_active: bool = False  # For g-prefix commands (gi, gs, gd, ga)
         self._setup_ui()
         self._connect_signals()
 
@@ -181,7 +192,9 @@ class MessageList(QWidget):
 
         self.empty_title = QLabel()
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_title.setStyleSheet("font-size: 18px; font-weight: bold; color: #333; margin-top: 16px;")
+        self.empty_title.setStyleSheet(
+            "font-size: 18px; font-weight: bold; color: #333; margin-top: 16px;"
+        )
         empty_layout.addWidget(self.empty_title)
 
         self.empty_subtitle = QLabel()
@@ -218,7 +231,9 @@ class MessageList(QWidget):
             self._sort_ascending = column != self.COL_DATE
 
         # Update sort indicator
-        order = Qt.SortOrder.AscendingOrder if self._sort_ascending else Qt.SortOrder.DescendingOrder
+        order = (
+            Qt.SortOrder.AscendingOrder if self._sort_ascending else Qt.SortOrder.DescendingOrder
+        )
         self.table.horizontalHeader().setSortIndicator(column, order)
 
         # Re-sort and refresh
@@ -351,10 +366,36 @@ class MessageList(QWidget):
 
         # g prefix for go-to commands
         elif key == Qt.Key.Key_G and not modifiers:
-            # Wait for next key
-            # TODO: Implement g-prefix commands (gi, gs, gd)
-            pass
+            if self._g_prefix_active:
+                # gg - go to top
+                self.table.selectRow(0)
+                self._g_prefix_active = False
+            else:
+                self._g_prefix_active = True
+            return
 
+        # Handle second key after g prefix
+        elif self._g_prefix_active:
+            self._g_prefix_active = False
+            if key == Qt.Key.Key_I:
+                # gi - go to inbox
+                self.goto_folder_requested.emit("inbox")
+            elif key == Qt.Key.Key_S:
+                # gs - go to sent
+                self.goto_folder_requested.emit("sent")
+            elif key == Qt.Key.Key_D:
+                # gd - go to drafts
+                self.goto_folder_requested.emit("drafts")
+            elif key == Qt.Key.Key_A:
+                # ga - go to archive
+                self.goto_folder_requested.emit("archive")
+            elif key == Qt.Key.Key_T:
+                # gt - go to trash
+                self.goto_folder_requested.emit("trash")
+            return
+
+        # Reset g prefix on any other key
+        self._g_prefix_active = False
         super().keyPressEvent(event)
 
     def _move_selection(self, delta: int, mark_read: bool = False) -> None:
@@ -405,6 +446,10 @@ class MessageList(QWidget):
 
         # Handle empty list
         if not self._messages:
+            # Clear table to avoid stale data and accessibility errors
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
+            self.table.setRowCount(0)
             if empty_state:
                 self._set_empty_state(empty_state)
             else:
@@ -423,6 +468,9 @@ class MessageList(QWidget):
         # Disable updates during bulk population for performance
         self.table.setUpdatesEnabled(False)
         try:
+            # Clear selection before clearing rows to avoid accessibility errors
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
             self.table.setRowCount(0)
             self.table.setRowCount(len(self._messages))
 
@@ -530,15 +578,18 @@ class MessageList(QWidget):
         # Create context menu
         menu = QMenu(self)
 
+        # Note: triggered signal passes bool, so lambdas need to accept it
+        # Using default arg m=message to capture message by value
+
         # Reply actions
         reply_action = menu.addAction("Reply")
-        reply_action.triggered.connect(lambda: self.reply_requested.emit(message))
+        reply_action.triggered.connect(lambda _, m=message: self.reply_requested.emit(m))
 
         reply_all_action = menu.addAction("Reply All")
-        reply_all_action.triggered.connect(lambda: self.reply_all_requested.emit(message))
+        reply_all_action.triggered.connect(lambda _, m=message: self.reply_all_requested.emit(m))
 
         forward_action = menu.addAction("Forward")
-        forward_action.triggered.connect(lambda: self.forward_requested.emit(message))
+        forward_action.triggered.connect(lambda _, m=message: self.forward_requested.emit(m))
 
         menu.addSeparator()
 
@@ -551,13 +602,13 @@ class MessageList(QWidget):
 
         # Archive, delete, junk
         archive_action = menu.addAction("Archive")
-        archive_action.triggered.connect(lambda: self.archive_requested.emit(message))
+        archive_action.triggered.connect(lambda _, m=message: self.archive_requested.emit(m))
 
         delete_action = menu.addAction("Delete")
-        delete_action.triggered.connect(lambda: self.delete_requested.emit(message))
+        delete_action.triggered.connect(lambda _, m=message: self.delete_requested.emit(m))
 
         junk_action = menu.addAction("Move to Junk")
-        junk_action.triggered.connect(lambda: self.junk_requested.emit(message))
+        junk_action.triggered.connect(lambda _, m=message: self.junk_requested.emit(m))
 
         menu.addSeparator()
 
@@ -565,17 +616,17 @@ class MessageList(QWidget):
         if message.maildir_path:
             export_eml_action = menu.addAction("Export as .eml…")
             export_eml_action.triggered.connect(
-                lambda: self.export_as_eml_requested.emit(message)
+                lambda _, m=message: self.export_as_eml_requested.emit(m)
             )
 
             show_in_finder_action = menu.addAction("Show in Finder")
             show_in_finder_action.triggered.connect(
-                lambda: self.show_in_finder_requested.emit(message)
+                lambda _, m=message: self.show_in_finder_requested.emit(m)
             )
 
         copy_id_action = menu.addAction("Copy Message ID")
         copy_id_action.triggered.connect(
-            lambda: self.copy_message_id_requested.emit(message)
+            lambda _, m=message: self.copy_message_id_requested.emit(m)
         )
 
         # Show the menu at the cursor position

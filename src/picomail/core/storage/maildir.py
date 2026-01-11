@@ -573,6 +573,111 @@ class MaildirStorage:
         logger.info("Migration complete", migrated=migrated, skipped=skipped)
         return migrated, skipped
 
+    def extract_attachments_info(self, msg: EmailMessage) -> list[dict[str, str | int | bool | None]]:
+        """Extract attachment metadata from a message.
+
+        Args:
+            msg: Parsed email message
+
+        Returns:
+            List of dicts with attachment info:
+            {filename, content_type, size_bytes, content_id, is_inline, part_index}
+        """
+        attachments: list[dict[str, str | int | bool | None]] = []
+        part_index = 0
+
+        if not msg.is_multipart():
+            return attachments
+
+        for part in msg.walk():
+            content_disposition = part.get_content_disposition()
+            content_type = part.get_content_type()
+
+            # Skip multipart containers and text bodies
+            if part.is_multipart():
+                continue
+            if content_type in ("text/plain", "text/html") and content_disposition != "attachment":
+                continue
+
+            # Check if it's an attachment or inline content
+            is_inline = content_disposition == "inline"
+            is_attachment = content_disposition == "attachment"
+
+            # Also treat parts with Content-ID as potential inline images
+            content_id = part.get("Content-ID")
+            if content_id:
+                # Strip angle brackets from Content-ID
+                content_id = content_id.strip("<>")
+                is_inline = True
+
+            if is_attachment or is_inline or content_id:
+                filename = part.get_filename()
+                if not filename and content_id:
+                    # Generate filename from content type for inline images
+                    ext = content_type.split("/")[-1] if "/" in content_type else "bin"
+                    filename = f"inline_{part_index}.{ext}"
+
+                # Get size
+                payload = part.get_payload(decode=True)
+                size_bytes = len(payload) if payload else 0
+
+                attachments.append({
+                    "filename": filename,
+                    "content_type": content_type,
+                    "size_bytes": size_bytes,
+                    "content_id": content_id,
+                    "is_inline": is_inline,
+                    "part_index": part_index,
+                })
+
+            part_index += 1
+
+        return attachments
+
+    def extract_attachment_content(
+        self,
+        msg: EmailMessage,
+        part_index: int | None = None,
+        content_id: str | None = None,
+    ) -> bytes | None:
+        """Extract attachment content from a message.
+
+        Can identify attachment by either part_index or content_id.
+
+        Args:
+            msg: Parsed email message
+            part_index: Index of the part in walk() order
+            content_id: Content-ID header value (without angle brackets)
+
+        Returns:
+            Raw attachment bytes, or None if not found
+        """
+        if not msg.is_multipart():
+            return None
+
+        current_index = 0
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+
+            # Match by content_id if provided
+            if content_id:
+                part_cid = part.get("Content-ID")
+                if part_cid:
+                    part_cid = part_cid.strip("<>")
+                    if part_cid == content_id:
+                        payload = part.get_payload(decode=True)
+                        return payload if isinstance(payload, bytes) else None
+
+            # Match by part_index
+            if part_index is not None and current_index == part_index:
+                payload = part.get_payload(decode=True)
+                return payload if isinstance(payload, bytes) else None
+
+            current_index += 1
+
+        return None
+
     def get_snippet(self, msg: EmailMessage, max_length: int = 200) -> str:
         """Extract a preview snippet from a message.
 

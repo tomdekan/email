@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -234,7 +235,6 @@ class Database:
 
     def save_account(self, account: Account) -> None:
         """Save or update an account."""
-        from picomail.core.models import Account
 
         data = account.to_db_dict()
         self.connection.execute(
@@ -262,9 +262,7 @@ class Database:
         """Get an account by ID."""
         from picomail.core.models import Account
 
-        cursor = self.connection.execute(
-            "SELECT * FROM accounts WHERE id = ?", (account_id,)
-        )
+        cursor = self.connection.execute("SELECT * FROM accounts WHERE id = ?", (account_id,))
         row = cursor.fetchone()
         if row:
             return Account.from_db_row(dict(row))
@@ -274,9 +272,7 @@ class Database:
         """Get all accounts."""
         from picomail.core.models import Account
 
-        cursor = self.connection.execute(
-            "SELECT * FROM accounts ORDER BY name"
-        )
+        cursor = self.connection.execute("SELECT * FROM accounts ORDER BY name")
         return [Account.from_db_row(dict(row)) for row in cursor.fetchall()]
 
     def delete_account(self, account_id: str) -> None:
@@ -337,9 +333,7 @@ class Database:
         """Get a folder by ID."""
         from picomail.core.models import Folder
 
-        cursor = self.connection.execute(
-            "SELECT * FROM folders WHERE id = ?", (folder_id,)
-        )
+        cursor = self.connection.execute("SELECT * FROM folders WHERE id = ?", (folder_id,))
         row = cursor.fetchone()
         if row:
             return Folder.from_db_row(dict(row))
@@ -383,11 +377,15 @@ class Database:
 
     # ==================== Message Operations ====================
 
-    def save_message(self, message: Message) -> None:
+    def save_message(self, message: Message) -> str:
         """Save or update a message.
 
         Uses ON CONFLICT to handle duplicate messages by remote_uid,
         preserving the existing message ID and updating metadata.
+
+        Returns:
+            The actual message ID in the database (may differ from message.id
+            if there was a conflict and an existing row was updated).
         """
         data = message.to_db_dict()
         self.connection.execute(
@@ -447,13 +445,21 @@ class Database:
             ),
         )
 
+        # Get the actual ID stored (may differ if ON CONFLICT updated existing row)
+        cursor = self.connection.execute(
+            "SELECT id FROM messages WHERE account_id = ? AND folder_id = ? AND remote_uid = ?",
+            (data["account_id"], data["folder_id"], data["remote_uid"]),
+        )
+        row = cursor.fetchone()
+        actual_id: str = row["id"] if row else data["id"]
+        message.id = actual_id  # Update the message object with the actual ID
+        return actual_id
+
     def get_message(self, message_id: str) -> Message | None:
         """Get a message by ID."""
         from picomail.core.models import Message
 
-        cursor = self.connection.execute(
-            "SELECT * FROM messages WHERE id = ?", (message_id,)
-        )
+        cursor = self.connection.execute("SELECT * FROM messages WHERE id = ?", (message_id,))
         row = cursor.fetchone()
         if row:
             return Message.from_db_row(dict(row))
@@ -563,6 +569,13 @@ class Database:
             (maildir_path, datetime.now().isoformat(), message_id),
         )
 
+    def update_message_folder(self, message_id: str, folder_id: str) -> None:
+        """Move a message to a different folder."""
+        self.connection.execute(
+            "UPDATE messages SET folder_id = ?, updated_at = ? WHERE id = ?",
+            (folder_id, datetime.now().isoformat(), message_id),
+        )
+
     def delete_message(self, message_id: str) -> None:
         """Delete a message."""
         self.connection.execute("DELETE FROM messages WHERE id = ?", (message_id,))
@@ -629,9 +642,7 @@ class Database:
         """Get a thread by ID."""
         from picomail.core.models import Thread
 
-        cursor = self.connection.execute(
-            "SELECT * FROM threads WHERE id = ?", (thread_id,)
-        )
+        cursor = self.connection.execute("SELECT * FROM threads WHERE id = ?", (thread_id,))
         row = cursor.fetchone()
         if row:
             return Thread.from_db_row(dict(row))
@@ -744,7 +755,7 @@ class Database:
         sql = f"""
             SELECT m.* FROM messages m
             JOIN messages_fts ON messages_fts.rowid = m.rowid
-            WHERE {' AND '.join(conditions)}
+            WHERE {" AND ".join(conditions)}
             ORDER BY rank
             LIMIT ?
         """
@@ -758,9 +769,7 @@ class Database:
         Called after parsing a message body to enable full-text search.
         """
         # Get the rowid for this message
-        cursor = self.connection.execute(
-            "SELECT rowid FROM messages WHERE id = ?", (message_id,)
-        )
+        cursor = self.connection.execute("SELECT rowid FROM messages WHERE id = ?", (message_id,))
         row = cursor.fetchone()
         if not row:
             return
@@ -865,6 +874,7 @@ class Database:
                 # to_addresses is stored as JSON array
                 try:
                     import json
+
                     to_list = json.loads(row[0])
                     for addr in to_list:
                         if isinstance(addr, str):

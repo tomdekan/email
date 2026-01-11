@@ -18,10 +18,10 @@ class TestFolderTreeSelection:
         from picomail.ui.widgets.folder_tree import FolderTree
 
         # We need to mock Qt since we're not running in a Qt app
-        with patch('picomail.ui.widgets.folder_tree.QWidget.__init__'):
-            with patch('picomail.ui.widgets.folder_tree.QVBoxLayout'):
-                with patch('picomail.ui.widgets.folder_tree.QTreeView'):
-                    with patch('picomail.ui.widgets.folder_tree.QStandardItemModel'):
+        with patch("picomail.ui.widgets.folder_tree.QWidget.__init__"):
+            with patch("picomail.ui.widgets.folder_tree.QVBoxLayout"):
+                with patch("picomail.ui.widgets.folder_tree.QTreeView"):
+                    with patch("picomail.ui.widgets.folder_tree.QStandardItemModel"):
                         tree = FolderTree.__new__(FolderTree)
                         tree._folders = {}
                         tree._selected_folder = None
@@ -153,6 +153,57 @@ class TestFolderTreeReloadLogic:
         # Verify unified inbox was selected (no specific folder)
         mock_folder_tree.select_folder.assert_not_called()
         mock_folder_tree.select_unified_inbox.assert_called_once()
+
+
+class TestFolderTreeSignalReconnection:
+    """Tests for signal reconnection after model reload.
+
+    Regression test for: folder switching stopped working after sync completed.
+    The bug was that setModel() creates a new selection model, orphaning
+    the old currentChanged signal connection.
+    """
+
+    def test_setup_model_reconnects_selection_changed_signal(self):
+        """Verify _setup_model reconnects currentChanged to new selection model.
+
+        When setModel() is called, Qt creates a new selection model. The
+        currentChanged signal must be reconnected or folder clicks do nothing.
+        """
+        from unittest.mock import MagicMock, patch
+
+        with patch("picomail.ui.widgets.folder_tree.QWidget.__init__"):
+            with patch("picomail.ui.widgets.folder_tree.QVBoxLayout"):
+                with patch("picomail.ui.widgets.folder_tree.QTreeView") as mock_tree_class:
+                    with patch("picomail.ui.widgets.folder_tree.QStandardItemModel"):
+                        with patch("picomail.ui.widgets.folder_tree.QStandardItem"):
+                            from picomail.ui.widgets.folder_tree import FolderTree
+
+                            # Create mock tree and selection models
+                            mock_tree = MagicMock()
+                            mock_tree_class.return_value = mock_tree
+
+                            # Track selection models created
+                            selection_model_1 = MagicMock()
+                            selection_model_2 = MagicMock()
+                            mock_tree.selectionModel.side_effect = [
+                                selection_model_1,  # First call in _setup_model (from __init__)
+                                selection_model_2,  # Second call in _setup_model (after reload)
+                            ]
+
+                            widget = FolderTree.__new__(FolderTree)
+                            widget.tree = mock_tree
+
+                            # Simulate first _setup_model call (from __init__)
+                            widget._setup_model()
+
+                            # Verify first selection model got connected
+                            selection_model_1.currentChanged.connect.assert_called_once()
+
+                            # Simulate second _setup_model call (from _reload_folder_tree)
+                            widget._setup_model()
+
+                            # Verify second selection model also got connected
+                            selection_model_2.currentChanged.connect.assert_called_once()
 
 
 class TestFolderSelectionSignals:

@@ -112,6 +112,10 @@ class ShortcutsHelpDialog(QDialog):
                     ("K", "Move up and mark read"),
                     ("g g", "Go to top"),
                     ("G", "Go to bottom"),
+                    ("g i", "Go to inbox"),
+                    ("g s", "Go to sent"),
+                    ("g d", "Go to drafts"),
+                    ("g a", "Go to archive"),
                     ("o / Enter", "Open message"),
                     ("/", "Focus search"),
                     ("Esc", "Clear search / Close dialog"),
@@ -180,6 +184,7 @@ class ShortcutsHelpDialog(QDialog):
             self._create_section(
                 "Global",
                 [
+                    ("Ctrl+K", "Search messages"),
                     ("Ctrl+Shift+N", "Sync / Refresh"),
                     ("?", "Show this help"),
                 ],

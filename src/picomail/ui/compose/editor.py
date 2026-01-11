@@ -5,35 +5,30 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING
 
 import aiohttp
 import structlog
-
-from PySide6.QtCore import Qt, Signal, QTimer, QPoint, QSize, QRect
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
     QKeyEvent,
     QPainter,
-    QPen,
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
 )
 from PySide6.QtWidgets import (
-    QPlainTextEdit,
-    QWidget,
-    QMenu,
-    QTextEdit,
-    QVBoxLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
+    QPlainTextEdit,
     QPushButton,
-    QFrame,
-    QSizePolicy,
-    QApplication,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 from picomail.utils.async_helper import run_async
@@ -94,6 +89,7 @@ class LanguageToolChecker:
     def _load_credentials(self) -> None:
         """Load credentials from keychain."""
         from picomail.platform.keychain import get_languagetool_credentials
+
         self._email, self._api_key = get_languagetool_credentials()
 
     def reload_credentials(self) -> None:
@@ -137,15 +133,15 @@ class LanguageToolChecker:
                     data["apiKey"] = self._api_key
 
                 async with session.post(
-                    self.api_url,
-                    data=data,
-                    timeout=aiohttp.ClientTimeout(total=10)
+                    self.api_url, data=data, timeout=aiohttp.ClientTimeout(total=10)
                 ) as resp:
                     if resp.status == 401:
                         logger.warning("LanguageTool API authentication failed - check credentials")
                         return []
                     if resp.status == 403:
-                        logger.warning("LanguageTool API access denied - may need premium subscription")
+                        logger.warning(
+                            "LanguageTool API access denied - may need premium subscription"
+                        )
                         return []
                     if resp.status != 200:
                         logger.warning("LanguageTool API error", status=resp.status)
@@ -170,15 +166,17 @@ class LanguageToolChecker:
             replacements = [r["value"] for r in match.get("replacements", [])[:10]]
             rule = match.get("rule", {})
 
-            errors.append(LanguageToolError(
-                offset=match["offset"],
-                length=match["length"],
-                message=match.get("message", ""),
-                short_message=match.get("shortMessage", ""),
-                replacements=replacements,
-                rule_id=rule.get("id", ""),
-                rule_category=rule.get("category", {}).get("id", ""),
-            ))
+            errors.append(
+                LanguageToolError(
+                    offset=match["offset"],
+                    length=match["length"],
+                    message=match.get("message", ""),
+                    short_message=match.get("shortMessage", ""),
+                    replacements=replacements,
+                    rule_id=rule.get("id", ""),
+                    rule_category=rule.get("category", {}).get("id", ""),
+                )
+            )
 
         return errors
 
@@ -480,7 +478,7 @@ class ErrorGutter(QWidget):
     # Gutter width in pixels
     GUTTER_WIDTH = 4
 
-    def __init__(self, editor: "MarkdownEditor") -> None:
+    def __init__(self, editor: MarkdownEditor) -> None:
         super().__init__(editor)
         self._editor = editor
         self._error_lines: dict[int, str] = {}  # line_num -> error_type ("spelling" or "grammar")
@@ -503,8 +501,9 @@ class ErrorGutter(QWidget):
         # Find which line was clicked
         block = self._editor.firstVisibleBlock()
         block_number = block.blockNumber()
-        top = int(self._editor.blockBoundingGeometry(block).translated(
-            self._editor.contentOffset()).top())
+        top = int(
+            self._editor.blockBoundingGeometry(block).translated(self._editor.contentOffset()).top()
+        )
         bottom = top + int(self._editor.blockBoundingRect(block).height())
 
         y = event.pos().y()
@@ -533,8 +532,9 @@ class ErrorGutter(QWidget):
 
         block = self._editor.firstVisibleBlock()
         block_number = block.blockNumber()
-        top = int(self._editor.blockBoundingGeometry(block).translated(
-            self._editor.contentOffset()).top())
+        top = int(
+            self._editor.blockBoundingGeometry(block).translated(self._editor.contentOffset()).top()
+        )
         bottom = top + int(self._editor.blockBoundingRect(block).height())
 
         while block.isValid() and top <= event.rect().bottom():
@@ -552,9 +552,11 @@ class ErrorGutter(QWidget):
 
                     # Draw a colored bar for this line
                     painter.fillRect(
-                        0, top,
-                        self.GUTTER_WIDTH, int(self._editor.blockBoundingRect(block).height()),
-                        color
+                        0,
+                        top,
+                        self.GUTTER_WIDTH,
+                        int(self._editor.blockBoundingRect(block).height()),
+                        color,
                     )
 
             block = block.next()
@@ -600,6 +602,7 @@ class MarkdownEditor(QPlainTextEdit):
         self._vim_enabled = True
         self._mode = VimMode.INSERT  # Start in insert mode for convenience
         self._pending_operator = ""
+        self._pending_text_object = ""  # For iw, aw text objects
         self._pending_count = ""
         self._register = ""  # Yank register
 
@@ -647,9 +650,7 @@ class MarkdownEditor(QPlainTextEdit):
         gutter_width = ErrorGutter.GUTTER_WIDTH
         self.setViewportMargins(gutter_width, 0, 0, 0)
         cr = self.contentsRect()
-        self._error_gutter.setGeometry(
-            QRect(cr.left(), cr.top(), gutter_width, cr.height())
-        )
+        self._error_gutter.setGeometry(QRect(cr.left(), cr.top(), gutter_width, cr.height()))
 
     def _update_gutter(self, rect: QRect, dy: int) -> None:
         """Update gutter when editor scrolls or content changes."""
@@ -750,15 +751,11 @@ class MarkdownEditor(QPlainTextEdit):
         #   "On January 10, 2026 at 14:34, Name <email> wrote:"
         #   "On 10 Jan 2026, at 14:22, Name wrote:"
         #   "On Mon, Jan 10, 2026 at 2:34 PM Name wrote:"
-        attribution_pattern = re.compile(
-            r'^On\s+.+?\s+wrote:\s*$',
-            re.MULTILINE | re.IGNORECASE
-        )
+        attribution_pattern = re.compile(r"^On\s+.+?\s+wrote:\s*$", re.MULTILINE | re.IGNORECASE)
 
         # Find forwarded message markers
         forward_pattern = re.compile(
-            r'^-{5,}\s*(Forwarded message|Original Message)\s*-{0,}',
-            re.MULTILINE | re.IGNORECASE
+            r"^-{5,}\s*(Forwarded message|Original Message)\s*-{0,}", re.MULTILINE | re.IGNORECASE
         )
 
         # Find the earliest marker that starts quoted content
@@ -783,13 +780,13 @@ class MarkdownEditor(QPlainTextEdit):
 
             # Also exclude individual quoted lines (starting with ">")
             # Find the line containing this error
-            line_start = text.rfind('\n', 0, error.offset) + 1
-            line_end = text.find('\n', error.offset)
+            line_start = text.rfind("\n", 0, error.offset) + 1
+            line_end = text.find("\n", error.offset)
             if line_end == -1:
                 line_end = len(text)
             line = text[line_start:line_end]
 
-            if line.lstrip().startswith('>'):
+            if line.lstrip().startswith(">"):
                 return True
 
             return False
@@ -920,7 +917,9 @@ class MarkdownEditor(QPlainTextEdit):
             menu.addSeparator()
 
             # Add "Ignore" option
-            ignore_action = menu.addAction(f"Ignore '{self.toPlainText()[error.offset:error.end]}'")
+            ignore_action = menu.addAction(
+                f"Ignore '{self.toPlainText()[error.offset : error.end]}'"
+            )
             ignore_action.triggered.connect(lambda: self._ignore_error(error))
 
             menu.addSeparator()
@@ -968,6 +967,7 @@ class MarkdownEditor(QPlainTextEdit):
         if key == Qt.Key.Key_Escape:
             self.set_mode(VimMode.NORMAL)
             self._pending_operator = ""
+            self._pending_text_object = ""
             self._pending_count = ""
             return
 
@@ -1000,6 +1000,18 @@ class MarkdownEditor(QPlainTextEdit):
 
         count = int(self._pending_count) if self._pending_count else 1
         self._pending_count = ""
+
+        # Handle pending operator + motion/text-object (must come before single-key commands)
+        if self._pending_operator in ("d", "c", "y"):
+            handled = self._handle_operator_pending(text, cursor, count)
+            if handled:
+                return
+
+        # Handle inner/a text objects: iw, aw
+        if self._pending_text_object in ("i", "a") and self._pending_operator in ("d", "c", "y"):
+            handled = self._handle_text_object(text, cursor)
+            if handled:
+                return
 
         # Movement keys
         if text == "h":
@@ -1036,7 +1048,28 @@ class MarkdownEditor(QPlainTextEdit):
 
         if text == "e":
             for _ in range(count):
-                cursor.movePosition(cursor.MoveOperation.EndOfWord, cursor.MoveMode.MoveAnchor)
+                # Vim 'e': move to end of word, skipping whitespace if needed
+                doc = self.document()
+                pos = cursor.position()
+                text_len = doc.characterCount() - 1
+
+                # Skip whitespace first
+                while pos < text_len and doc.characterAt(pos).isspace():
+                    pos += 1
+
+                # Now move to end of word
+                if pos < text_len:
+                    cursor.setPosition(pos)
+                    # Move through word characters to find end
+                    while pos < text_len:
+                        next_char = doc.characterAt(pos)
+                        if next_char.isspace():
+                            break
+                        pos += 1
+                    # Position at last char of word (not after it)
+                    if pos > cursor.position():
+                        cursor.setPosition(pos - 1)
+
             self.setTextCursor(cursor)
             return
 
@@ -1139,6 +1172,20 @@ class MarkdownEditor(QPlainTextEdit):
             cursor.deletePreviousChar()
             return
 
+        # D - delete to end of line
+        if text == "D":
+            cursor.movePosition(cursor.MoveOperation.EndOfLine, cursor.MoveMode.KeepAnchor)
+            self._register = cursor.selectedText()
+            cursor.removeSelectedText()
+            return
+
+        # C - change to end of line
+        if text == "C":
+            cursor.movePosition(cursor.MoveOperation.EndOfLine, cursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
+            self.set_mode(VimMode.INSERT)
+            return
+
         if text == "d":
             if self._pending_operator == "d":
                 # dd - delete line
@@ -1198,6 +1245,76 @@ class MarkdownEditor(QPlainTextEdit):
         if modifiers == Qt.KeyboardModifier.ControlModifier and text == "r":
             self.redo()
             return
+
+    def _handle_operator_pending(self, text: str, cursor: QTextCursor, count: int) -> bool:
+        """Handle keys when an operator (d, c, y) is pending. Returns True if handled."""
+        op = self._pending_operator
+
+        # dw/cw/yw - operator + word motion
+        if text == "w":
+            self._pending_operator = ""
+            cursor.movePosition(cursor.MoveOperation.NextWord, cursor.MoveMode.KeepAnchor)
+            self._register = cursor.selectedText()
+            if op in ("d", "c"):
+                cursor.removeSelectedText()
+            else:
+                cursor.clearSelection()
+                self.setTextCursor(cursor)
+            if op == "c":
+                self.set_mode(VimMode.INSERT)
+            return True
+
+        # di*/ci*/yi* - "inner" text objects
+        if text == "i":
+            self._pending_text_object = "i"
+            return True
+
+        # da*/ca*/ya* - "a" text objects (includes surrounding)
+        if text == "a":
+            self._pending_text_object = "a"
+            return True
+
+        # Operator not completed - reset
+        self._pending_operator = ""
+        return False
+
+    def _handle_text_object(self, text: str, cursor: QTextCursor) -> bool:
+        """Handle text object completion (iw, aw). Returns True if handled."""
+        obj_type = self._pending_text_object
+        op = self._pending_operator
+
+        if text == "w":
+            self._pending_operator = ""
+            self._pending_text_object = ""
+
+            # Select word under cursor
+            cursor.select(cursor.SelectionType.WordUnderCursor)
+
+            if obj_type == "a":
+                # "a word" includes trailing space
+                start = cursor.selectionStart()
+                end = cursor.selectionEnd()
+                doc = self.document()
+                if end < doc.characterCount() - 1:
+                    next_char = doc.characterAt(end)
+                    if next_char == " ":
+                        cursor.setPosition(start)
+                        cursor.setPosition(end + 1, cursor.MoveMode.KeepAnchor)
+
+            self._register = cursor.selectedText()
+            if op in ("d", "c"):
+                cursor.removeSelectedText()
+            else:
+                cursor.clearSelection()
+                self.setTextCursor(cursor)
+            if op == "c":
+                self.set_mode(VimMode.INSERT)
+            return True
+
+        # Unknown text object - reset
+        self._pending_operator = ""
+        self._pending_text_object = ""
+        return False
 
     def _handle_visual_mode(self, key: int, text: str, modifiers) -> None:
         """Handle key press in visual mode."""

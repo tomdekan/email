@@ -365,6 +365,25 @@ class GmailBackend(AbstractBackend):
         )
         return uid
 
+    async def archive_message(self, uid: str, from_folder: str) -> None:
+        """Archive a message by removing the INBOX label.
+
+        In Gmail, archiving just means removing from inbox.
+        The message remains in All Mail automatically.
+        """
+        if not self._service:
+            raise ConnectionError("Not connected")
+
+        await self._run_api(
+            self._service.users().messages().modify(
+                userId="me",
+                id=uid,
+                body={
+                    "removeLabelIds": [from_folder],
+                },
+            )
+        )
+
     async def copy_message(
         self,
         uid: str,

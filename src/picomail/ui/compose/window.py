@@ -9,14 +9,15 @@ import email.mime.multipart
 import email.mime.text
 import email.utils
 import mimetypes
-from datetime import datetime
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import structlog
-from PySide6.QtCore import QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QFileSystemWatcher, Qt, QTimer, Signal, Slot
+from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
-    QApplication,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -30,7 +31,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from picomail.ui.compose.address_bar import AddressField, SubjectField
 from picomail.ui.compose.editor import MarkdownEditor, VimMode
@@ -78,6 +78,15 @@ class ComposeWindow(QMainWindow):
         self._sending = False
         self._send_timer: QTimer | None = None
         self._send_countdown = 0
+
+        # External editor state
+        self._external_edit_path: Path | None = None
+        self._file_watcher: QFileSystemWatcher | None = None
+        self._file_poll_timer: QTimer | None = None  # Fallback polling for file changes
+        self._last_external_mtime: float = 0  # Track file modification time
+        self._last_external_content: str = ""  # Track file content for comparison
+        self._syncing_from_external: bool = False  # Prevent infinite sync loops
+        self._sync_to_external_timer: QTimer | None = None  # Debounce writes to file
 
         self.setWindowTitle("Compose")
         self.setMinimumSize(800, 600)
@@ -262,10 +271,17 @@ class ComposeWindow(QMainWindow):
         self.vim_action.setChecked(True)
         self.vim_action.triggered.connect(self._toggle_vim)
 
+        # Edit in Cursor
+        self.cursor_action = toolbar.addAction("Edit in Cursor")
+        self.cursor_action.setShortcut("Ctrl+Shift+E")
+        self.cursor_action.triggered.connect(self._edit_in_cursor)
+
         # Spacer
         spacer = QWidget()
-        spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding,
-                            spacer.sizePolicy().verticalPolicy().Preferred)
+        spacer.setSizePolicy(
+            spacer.sizePolicy().horizontalPolicy().Expanding,
+            spacer.sizePolicy().verticalPolicy().Preferred,
+        )
         toolbar.addWidget(spacer)
 
         # Discard button
@@ -310,6 +326,7 @@ class ComposeWindow(QMainWindow):
         self.editor.mode_changed.connect(self._on_mode_changed)
         self.editor.cursorPositionChanged.connect(self._on_cursor_changed)
         self.editor.text_modified.connect(self._update_preview)
+        self.editor.textChanged.connect(self._on_editor_text_changed)
 
     @Slot(VimMode)
     def _on_mode_changed(self, mode: VimMode) -> None:
@@ -327,9 +344,9 @@ class ComposeWindow(QMainWindow):
 
         try:
             import markdown2
+
             html_content = markdown2.markdown(
-                markdown_text,
-                extras=["fenced-code-blocks", "tables", "strike", "task_list"]
+                markdown_text, extras=["fenced-code-blocks", "tables", "strike", "task_list"]
             )
         except ImportError:
             # Fallback if markdown2 not installed
@@ -414,6 +431,207 @@ class ComposeWindow(QMainWindow):
         else:
             self.mode_label.hide()
 
+    @Slot()
+    def _edit_in_cursor(self) -> None:
+        """Open draft in Cursor for external editing."""
+        # Create temp file with draft content
+        temp_dir = Path(tempfile.gettempdir()) / "picomail_drafts"
+        temp_dir.mkdir(exist_ok=True)
+
+        # Use subject or timestamp for filename
+        subject = self.subject_field.text().strip() or "draft"
+        safe_subject = "".join(c if c.isalnum() or c in " -_" else "_" for c in subject)[:50]
+        self._external_edit_path = temp_dir / f"{safe_subject}.md"
+
+        # Write current content
+        content = self.editor.toPlainText()
+        self._external_edit_path.write_text(content)
+        self._last_external_content = content
+        self._last_external_mtime = self._external_edit_path.stat().st_mtime
+
+        # Set up file watcher (may not work reliably on all platforms)
+        if self._file_watcher:
+            self._file_watcher.removePaths(self._file_watcher.files())
+        else:
+            self._file_watcher = QFileSystemWatcher(self)
+            self._file_watcher.fileChanged.connect(self._on_external_edit)
+
+        self._file_watcher.addPath(str(self._external_edit_path))
+
+        # Set up polling timer as fallback (more reliable than QFileSystemWatcher)
+        if not self._file_poll_timer:
+            self._file_poll_timer = QTimer(self)
+            self._file_poll_timer.timeout.connect(self._poll_external_file)
+        self._file_poll_timer.start(500)  # Check every 500ms
+
+        # Open in Cursor (use -r to reuse window, -g to go to file)
+        try:
+            subprocess.Popen(["cursor", "-r", "-g", str(self._external_edit_path)])
+            self.status_bar.showMessage(
+                f"Editing in Cursor (save with Cmd+S to sync): {self._external_edit_path.name}",
+                8000,
+            )
+            logger.info("Opened draft in Cursor", path=str(self._external_edit_path))
+        except FileNotFoundError:
+            # Try 'code' as fallback (VS Code)
+            try:
+                subprocess.Popen(["code", "-r", "-g", str(self._external_edit_path)])
+                self.status_bar.showMessage(
+                    f"Editing in VS Code (save with Cmd+S to sync): {self._external_edit_path.name}",
+                    8000,
+                )
+            except FileNotFoundError:
+                self.status_bar.showMessage(
+                    "Error: Neither 'cursor' nor 'code' command found", 5000
+                )
+                logger.error("External editor not found")
+
+    @Slot()
+    def _on_editor_text_changed(self) -> None:
+        """Handle text changes in the editor - sync to external file."""
+        # Skip if we're syncing from external edit (prevent infinite loop)
+        if self._syncing_from_external:
+            return
+
+        # Skip if no external edit session active
+        if not self._external_edit_path or not self._external_edit_path.exists():
+            return
+
+        # Debounce: cancel any pending write and schedule a new one
+        if self._sync_to_external_timer:
+            self._sync_to_external_timer.stop()
+        else:
+            self._sync_to_external_timer = QTimer(self)
+            self._sync_to_external_timer.setSingleShot(True)
+            self._sync_to_external_timer.timeout.connect(self._sync_to_external_file)
+
+        # Write after 300ms of no typing
+        self._sync_to_external_timer.start(300)
+
+    @Slot()
+    def _sync_to_external_file(self) -> None:
+        """Write editor content to external file."""
+        if not self._external_edit_path:
+            return
+
+        try:
+            content = self.editor.toPlainText()
+
+            # Skip if content hasn't changed
+            if content == self._last_external_content:
+                return
+
+            # Temporarily remove from watcher to avoid triggering our own write
+            if self._file_watcher:
+                self._file_watcher.removePath(str(self._external_edit_path))
+
+            self._external_edit_path.write_text(content)
+
+            # Update tracking
+            self._last_external_content = content
+            self._last_external_mtime = self._external_edit_path.stat().st_mtime
+
+            # Re-add to watcher
+            if self._file_watcher:
+                self._file_watcher.addPath(str(self._external_edit_path))
+
+            logger.debug("Synced editor to external file", path=str(self._external_edit_path))
+        except Exception as e:
+            logger.error("Failed to sync to external file", error=str(e))
+
+    @Slot()
+    def _poll_external_file(self) -> None:
+        """Poll external file for changes (fallback for unreliable QFileSystemWatcher)."""
+        if not self._external_edit_path:
+            return
+
+        if not self._external_edit_path.exists():
+            logger.warning(
+                "External edit file no longer exists", path=str(self._external_edit_path)
+            )
+            return
+
+        try:
+            current_mtime = self._external_edit_path.stat().st_mtime
+
+            # Check if file was modified externally
+            if current_mtime > self._last_external_mtime:
+                new_content = self._external_edit_path.read_text()
+
+                logger.debug(
+                    "File mtime changed",
+                    old_mtime=self._last_external_mtime,
+                    new_mtime=current_mtime,
+                    content_changed=(new_content != self._last_external_content),
+                )
+
+                # Only update if content actually changed
+                if new_content != self._last_external_content:
+                    self._last_external_mtime = current_mtime
+                    self._last_external_content = new_content
+
+                    # Update editor
+                    current_editor_content = self.editor.toPlainText()
+                    if new_content != current_editor_content:
+                        self._syncing_from_external = True
+
+                        cursor = self.editor.textCursor()
+                        pos = cursor.position()
+
+                        self.editor.setPlainText(new_content)
+
+                        cursor = self.editor.textCursor()
+                        cursor.setPosition(min(pos, len(new_content)))
+                        self.editor.setTextCursor(cursor)
+
+                        self._syncing_from_external = False
+
+                        self.status_bar.showMessage("Draft updated from Cursor", 3000)
+                        logger.info("Synced from Cursor", path=str(self._external_edit_path))
+                else:
+                    # mtime changed but content same - just update mtime
+                    self._last_external_mtime = current_mtime
+        except Exception as e:
+            logger.error("Failed to poll external file", error=str(e))
+
+    @Slot(str)
+    def _on_external_edit(self, path: str) -> None:
+        """Handle external file modification."""
+        file_path = Path(path)
+        if not file_path.exists():
+            return
+
+        try:
+            new_content = file_path.read_text()
+            current_content = self.editor.toPlainText()
+
+            if new_content != current_content:
+                # Set flag to prevent sync loop
+                self._syncing_from_external = True
+
+                # Preserve cursor position approximately
+                cursor = self.editor.textCursor()
+                pos = cursor.position()
+
+                self.editor.setPlainText(new_content)
+
+                # Restore cursor position (clamped to new length)
+                cursor = self.editor.textCursor()
+                cursor.setPosition(min(pos, len(new_content)))
+                self.editor.setTextCursor(cursor)
+
+                # Clear flag
+                self._syncing_from_external = False
+
+                self.status_bar.showMessage("Draft updated from external editor", 3000)
+                logger.debug("External edit synced", path=path)
+        except Exception as e:
+            logger.error("Failed to sync external edit", error=str(e))
+
+        # Re-add path to watcher (some systems remove it after modification)
+        if self._file_watcher and path not in self._file_watcher.files():
+            self._file_watcher.addPath(path)
+
     def _insert_format(self, prefix: str, suffix: str) -> None:
         """Insert formatting around selection or at cursor."""
         cursor = self.editor.textCursor()
@@ -489,7 +707,7 @@ class ComposeWindow(QMainWindow):
         text = self.editor.toPlainText()
         if text.strip():
             try:
-                from picomail.ui.dialogs.spell_dialog import SpellChecker, SpellCheckDialog
+                from picomail.ui.dialogs.spell_dialog import SpellCheckDialog, SpellChecker
 
                 # Quick check if spell checker is available
                 checker = SpellChecker()
@@ -598,9 +816,11 @@ class ComposeWindow(QMainWindow):
         try:
             if account.backend_type.value == "imap":
                 from picomail.backends.imap_backend import IMAPBackend
+
                 backend = IMAPBackend(account)
 
                 from picomail.platform.keychain import CredentialManager
+
                 creds = CredentialManager(account.id)
                 password = creds.get_imap_password()
 
@@ -642,9 +862,9 @@ class ComposeWindow(QMainWindow):
 
         try:
             import markdown2
+
             html_content = markdown2.markdown(
-                markdown_text,
-                extras=["fenced-code-blocks", "tables", "strike"]
+                markdown_text, extras=["fenced-code-blocks", "tables", "strike"]
             )
         except ImportError:
             html_content = f"<pre>{markdown_text}</pre>"
@@ -778,8 +998,7 @@ class ComposeWindow(QMainWindow):
                 account = next((a for a in self.accounts if a.id == account_id), None)
                 if account:
                     other_recipients = [
-                        r for r in other_recipients
-                        if account.email.lower() not in r.lower()
+                        r for r in other_recipients if account.email.lower() not in r.lower()
                     ]
 
                 if other_recipients:
@@ -854,4 +1073,20 @@ To: {to_str}
         # Cancel any pending send
         if self._send_timer:
             self._send_timer.stop()
+
+        # Cancel any pending sync timers
+        if self._sync_to_external_timer:
+            self._sync_to_external_timer.stop()
+        if self._file_poll_timer:
+            self._file_poll_timer.stop()
+
+        # Clean up file watcher and temp file
+        if self._file_watcher:
+            self._file_watcher.removePaths(self._file_watcher.files())
+        if self._external_edit_path and self._external_edit_path.exists():
+            try:
+                self._external_edit_path.unlink()
+            except OSError:
+                pass
+
         super().closeEvent(event)

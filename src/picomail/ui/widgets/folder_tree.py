@@ -51,6 +51,9 @@ class FolderTree(QWidget):
         self.model = QStandardItemModel()
         self.tree.setModel(self.model)
 
+        # Reconnect selection model signals (setModel creates a new selection model)
+        self.tree.selectionModel().currentChanged.connect(self._on_selection_changed)
+
         # Add "Unified Inbox" at the top
         self.unified_item = QStandardItem("Unified Inbox")
         self.unified_item.setData(None, self.FOLDER_ROLE)
@@ -60,7 +63,7 @@ class FolderTree(QWidget):
 
     def _connect_signals(self) -> None:
         """Connect widget signals."""
-        self.tree.selectionModel().currentChanged.connect(self._on_selection_changed)
+        # Note: currentChanged is connected in _setup_model since setModel() replaces the selection model
         self.tree.clicked.connect(self._on_item_clicked)
 
     def add_account(self, account: Account, folders: list[Folder]) -> None:

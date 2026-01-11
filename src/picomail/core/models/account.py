@@ -38,6 +38,7 @@ class GmailConfig(BaseModel):
     # OAuth tokens stored in keychain, referenced by account_id
     # Client ID and secret for OAuth flow
     client_id: str | None = None
+    client_secret: str | None = None
     # Scopes requested
     scopes: list[str] = Field(
         default_factory=lambda: [

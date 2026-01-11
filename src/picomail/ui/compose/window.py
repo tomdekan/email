@@ -1068,8 +1068,122 @@ To: {to_str}
         cursor.setPosition(0)
         self.editor.setTextCursor(cursor)
 
+    def _has_unsaved_content(self) -> bool:
+        """Check if there's content worth saving as a draft."""
+        # Check if there's any body content
+        body = self.editor.toPlainText().strip()
+        if not body:
+            return False
+
+        # If replying/forwarding, check if user added content beyond the quote
+        if self._reply_mode:
+            # Count lines that don't start with > (quote marker)
+            user_lines = [line for line in body.split("\n") if not line.strip().startswith(">")]
+            user_content = "\n".join(user_lines).strip()
+            # Filter out the "On ... wrote:" line
+            if user_content and "wrote:" not in user_content:
+                return True
+            # Check if there's content before the quote
+            lines = body.split("\n")
+            for line in lines:
+                if line.strip().startswith(">") or "wrote:" in line:
+                    break
+                if line.strip():
+                    return True
+            return False
+
+        return True
+
+    def _save_draft(self) -> bool:
+        """Save the current message as a draft.
+
+        Returns:
+            True if draft was saved successfully.
+        """
+        from datetime import datetime
+
+        from picomail.core.models import Address, Message
+
+        # Get selected account
+        account_id = self.from_combo.currentData()
+        account = next((a for a in self.accounts if a.id == account_id), None)
+        if not account:
+            return False
+
+        # Find drafts folder for this account
+        drafts_folder = self.db.get_folder_by_type(account_id, "drafts")
+        if not drafts_folder:
+            # No drafts folder - can't save
+            logger.warning("No drafts folder found for account", account_id=account_id)
+            return False
+
+        # Build message
+        to_text = self.to_field.text().strip()
+        cc_text = self.cc_field.text().strip() if self.cc_field.isVisible() else ""
+        subject = self.subject_field.text().strip()
+        body = self.editor.toPlainText()
+
+        draft = Message(
+            account_id=account_id,
+            folder_id=drafts_folder.id,
+            subject=subject or "(No subject)",
+            from_address=Address(email=account.email, name=account.name),
+            to_addresses=Address.parse_list(to_text) if to_text else [],
+            cc_addresses=Address.parse_list(cc_text) if cc_text else [],
+            date_sent=datetime.now(),
+            date_received=datetime.now(),
+            body_text=body,
+            snippet=body[:100] if body else "",
+            is_read=True,
+            is_draft=True,
+        )
+
+        # Set reply references if replying
+        if self._reply_to_message:
+            draft.in_reply_to = self._reply_to_message.message_id
+            if self._reply_to_message.references:
+                draft.references = self._reply_to_message.references.copy()
+            if self._reply_to_message.message_id:
+                draft.references.append(self._reply_to_message.message_id)
+
+        try:
+            self.db.save_message(draft)
+            logger.info("Saved draft", subject=subject)
+            return True
+        except Exception as e:
+            logger.error("Failed to save draft", error=str(e))
+            return False
+
     def closeEvent(self, event) -> None:
         """Handle window close."""
+        # Check for unsaved content
+        if self._has_unsaved_content() and not self._sending:
+            result = QMessageBox.question(
+                self,
+                "Save Draft?",
+                "Do you want to save this message as a draft?",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+
+            if result == QMessageBox.StandardButton.Cancel:
+                event.ignore()
+                return
+            elif result == QMessageBox.StandardButton.Save:
+                if not self._save_draft():
+                    # Failed to save - ask if user wants to discard anyway
+                    retry = QMessageBox.warning(
+                        self,
+                        "Save Failed",
+                        "Could not save draft. Discard message anyway?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    )
+                    if retry != QMessageBox.StandardButton.Yes:
+                        event.ignore()
+                        return
+
         # Cancel any pending send
         if self._send_timer:
             self._send_timer.stop()

@@ -34,7 +34,7 @@ from picomail.core.sync import SyncEngine, SyncProgress, SyncStatus
 from picomail.ui.widgets.folder_tree import FolderTree
 from picomail.ui.widgets.message_list import EmptyStateType, MessageList
 from picomail.ui.widgets.message_view import MessageView
-from picomail.ui.widgets.toast import ToastManager
+from picomail.ui.widgets.toast import ToastManager, ToastType
 from picomail.utils.async_helper import run_async
 
 if TYPE_CHECKING:
@@ -184,13 +184,15 @@ class MainWindow(QMainWindow):
         """Create application menu bar."""
         menu_bar = self.menuBar()
 
+        # PicoMail/Edit menu - Settings
+        edit_menu = menu_bar.addMenu("Edit")
+
+        settings_action = edit_menu.addAction("Settings...")
+        settings_action.setShortcut(QKeySequence("Ctrl+,"))
+        settings_action.triggered.connect(self._show_settings)
+
         # Tools menu
         tools_menu = menu_bar.addMenu("Tools")
-
-        languagetool_action = tools_menu.addAction("LanguageTool Settings...")
-        languagetool_action.triggered.connect(self._show_languagetool_settings)
-
-        tools_menu.addSeparator()
 
         rebuild_index_action = tools_menu.addAction("Rebuild Index from Maildir")
         rebuild_index_action.triggered.connect(self._rebuild_index_from_maildir)
@@ -205,20 +207,19 @@ class MainWindow(QMainWindow):
         shortcuts_action.setShortcut(QKeySequence("?"))
         shortcuts_action.triggered.connect(self._show_shortcuts_help)
 
-        help_menu.addSeparator()
+    def _show_settings(self) -> None:
+        """Show settings dialog."""
+        from picomail.ui.dialogs.settings_dialog import SettingsDialog
 
-        open_db_action = help_menu.addAction("Open Database in TablePlus")
-        open_db_action.triggered.connect(self._open_database_in_tableplus)
-
-        reveal_data_action = help_menu.addAction("Reveal Data Folder in Finder")
-        reveal_data_action.triggered.connect(self._reveal_data_folder)
-
-    def _show_languagetool_settings(self) -> None:
-        """Show LanguageTool settings dialog."""
-        from picomail.ui.dialogs.languagetool_settings import LanguageToolSettingsDialog
-
-        dialog = LanguageToolSettingsDialog(self)
+        dialog = SettingsDialog(self.db, self)
+        dialog.settings_changed.connect(self._on_settings_changed)
         dialog.exec()
+
+    def _on_settings_changed(self) -> None:
+        """Handle settings changes."""
+        # Reload folder tree in case accounts were removed
+        self._reload_folder_tree()
+        self._update_unread_count()
 
     def _show_shortcuts_help(self) -> None:
         """Show keyboard shortcuts help dialog."""
@@ -267,18 +268,6 @@ class MainWindow(QMainWindow):
         else:
             self.sync_label.setText(f"No files to migrate ({skipped} already have .eml)")
 
-    def _open_database_in_tableplus(self) -> None:
-        """Open the database in TablePlus."""
-        import subprocess
-
-        subprocess.run(["open", "-a", "TablePlus", str(self.db.db_path)])
-
-    def _reveal_data_folder(self) -> None:
-        """Reveal the data folder in Finder."""
-        import subprocess
-
-        subprocess.run(["open", "-R", str(self.db.db_path)])
-
     def _create_toolbar(self) -> None:
         """Create main toolbar."""
         toolbar = QToolBar("Main Toolbar")
@@ -322,6 +311,23 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+
+        # Offline banner (hidden by default)
+        self.offline_banner = QLabel("You're offline. Changes will sync when reconnected.")
+        self.offline_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.offline_banner.setStyleSheet(
+            """
+            QLabel {
+                background-color: #f59e0b;
+                color: #78350f;
+                padding: 8px;
+                font-weight: bold;
+                font-size: 13px;
+            }
+            """
+        )
+        self.offline_banner.hide()
+        layout.addWidget(self.offline_banner)
 
         # Create splitter for three panes
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -414,6 +420,9 @@ class MainWindow(QMainWindow):
 
         # Flag changes
         self.message_list.flag_toggled.connect(self._on_flag_toggled)
+
+        # Empty state actions
+        self.message_list.compose_requested.connect(self._on_compose)
 
         # Actions
         self.action_compose.triggered.connect(self._on_compose)
@@ -619,7 +628,7 @@ class MainWindow(QMainWindow):
         """Open compose window."""
         accounts = self.db.get_all_accounts()
         if not accounts:
-            QMessageBox.warning(self, "Error", "No accounts configured. Add an account first.")
+            self._toast_manager.show_warning("No accounts configured. Add an account first.")
             return
 
         from picomail.ui.compose import ComposeWindow
@@ -669,7 +678,7 @@ class MainWindow(QMainWindow):
         """Open compose window for reply/forward."""
         accounts = self.db.get_all_accounts()
         if not accounts:
-            QMessageBox.warning(self, "Error", "No accounts configured.")
+            self._toast_manager.show_warning("No accounts configured.")
             return
 
         # Load full message content if needed
@@ -705,7 +714,9 @@ class MainWindow(QMainWindow):
             "raw_message": raw_message,
             "reply_to": reply_to,
         }
-        self._send_countdown = 30  # 30 second delay
+        from picomail.ui.dialogs.settings_dialog import get_send_delay
+
+        self._send_countdown = get_send_delay()
 
         # Show countdown UI
         self.send_countdown_label.setText(f"Sending in {self._send_countdown}s...")
@@ -792,7 +803,7 @@ class MainWindow(QMainWindow):
             self._pending_send = None
             self.send_countdown_label.hide()
             self.sync_label.setText(f"Send failed: {e}")
-            QMessageBox.critical(self, "Send Failed", f"Failed to send message:\n{e}")
+            self._toast_manager.show_error(f"Send failed: {e}")
 
     @Slot()
     def _on_archive(self) -> None:
@@ -1017,6 +1028,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def _on_refresh(self) -> None:
         """Refresh/sync all accounts."""
+        self.action_refresh.setEnabled(False)
+        self.action_refresh.setText("Syncing...")
         self.sync_label.setText("Syncing...")
         run_async(self.sync_engine.sync_all_accounts())
 
@@ -1251,14 +1264,22 @@ class MainWindow(QMainWindow):
             self._reload_folder_tree()
             self._refresh_current_folder()
             self._update_unread_count()
+            # Re-enable refresh button
+            self.action_refresh.setEnabled(True)
+            self.action_refresh.setText("Refresh")
         elif status == SyncStatus.SYNCING:
             self.sync_label.setText("Syncing...")
             self._update_connection_indicator(is_online=True)
+            self.action_refresh.setEnabled(False)
+            self.action_refresh.setText("Syncing...")
         elif status == SyncStatus.ERROR:
             self.sync_progress.hide()
             state = self.sync_engine.get_status(account_id)
             error = state.last_error if state else "Unknown error"
             self.sync_label.setText(f"Sync error: {error}")
+            # Re-enable refresh button on error
+            self.action_refresh.setEnabled(True)
+            self.action_refresh.setText("Refresh")
             # Check if error indicates offline state
             is_offline = error and any(
                 keyword in error.lower()
@@ -1266,8 +1287,24 @@ class MainWindow(QMainWindow):
             )
             if is_offline:
                 self._update_connection_indicator(is_online=False)
+                # Show retry toast for connection errors
+                self._toast_manager.show_toast(
+                    "Connection failed. Check your network.",
+                    toast_type=ToastType.WARNING,
+                    duration=10000,
+                    action_text="Retry",
+                    action_callback=self._on_refresh,
+                )
             else:
                 self._update_connection_indicator(is_online=True, has_error=True)
+                # Show error toast with retry for other errors
+                self._toast_manager.show_toast(
+                    f"Sync error: {error}",
+                    toast_type=ToastType.ERROR,
+                    duration=8000,
+                    action_text="Retry",
+                    action_callback=self._on_refresh,
+                )
 
     def _update_connection_indicator(self, is_online: bool, has_error: bool = False) -> None:
         """Update the connection status indicator in the status bar."""
@@ -1278,15 +1315,18 @@ class MainWindow(QMainWindow):
         if is_online and not has_error:
             self.connection_indicator.setStyleSheet("color: #4CAF50; font-size: 12px;")
             self.connection_indicator.setToolTip("Connected")
+            self.offline_banner.hide()
             # Show toast when coming back online (not on first check)
             if was_online is False:
                 self._toast_manager.show_success("Connection restored")
         elif is_online and has_error:
             self.connection_indicator.setStyleSheet("color: #FF9800; font-size: 12px;")
             self.connection_indicator.setToolTip("Connected (with errors)")
+            self.offline_banner.hide()
         else:
             self.connection_indicator.setStyleSheet("color: #F44336; font-size: 12px;")
             self.connection_indicator.setToolTip("Offline - changes will sync when reconnected")
+            self.offline_banner.show()
             # Show toast on first offline detection (not repeatedly)
             if was_online is not False:
                 self._toast_manager.show_warning("Connection lost - working offline")

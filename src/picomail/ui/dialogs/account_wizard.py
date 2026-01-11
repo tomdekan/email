@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, Signal, Slot
-
-from picomail.utils.async_helper import run_async
+import structlog
+from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFormLayout,
     QHBoxLayout,
@@ -22,10 +21,9 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSpinBox,
     QStackedWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
-    QWizard,
-    QWizardPage,
 )
 
 from picomail.core.models import Account, BackendType, GmailConfig, IMAPConfig
@@ -33,6 +31,8 @@ from picomail.platform.keychain import CredentialManager
 
 if TYPE_CHECKING:
     from picomail.core.storage import Database
+
+logger = structlog.get_logger()
 
 
 # Common IMAP server configurations
@@ -239,10 +239,14 @@ class IMAPConfigPageWidget(QWidget):
         domain = email.split("@")[-1].lower() if "@" in email else ""
         if domain in KNOWN_PROVIDERS:
             provider = KNOWN_PROVIDERS[domain]
-            self.imap_host_edit.setText(provider["imap_host"])
-            self.imap_port_spin.setValue(provider["imap_port"])
-            self.smtp_host_edit.setText(provider["smtp_host"])
-            self.smtp_port_spin.setValue(provider["smtp_port"])
+            imap_host = str(provider.get("imap_host", ""))
+            imap_port = provider.get("imap_port", 993)
+            smtp_host = str(provider.get("smtp_host", ""))
+            smtp_port = provider.get("smtp_port", 587)
+            self.imap_host_edit.setText(imap_host)
+            self.imap_port_spin.setValue(imap_port if isinstance(imap_port, int) else 993)
+            self.smtp_host_edit.setText(smtp_host)
+            self.smtp_port_spin.setValue(smtp_port if isinstance(smtp_port, int) else 587)
 
     def get_config(self) -> IMAPConfig:
         return IMAPConfig(
@@ -296,6 +300,162 @@ class PasswordPageWidget(QWidget):
         return self.password_edit.text()
 
 
+class GmailOAuthPageWidget(QWidget):
+    """Page for Gmail OAuth setup."""
+
+    oauth_complete = Signal(str, str)  # access_token, refresh_token
+    oauth_failed = Signal(str)  # error message
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._oauth_thread: threading.Thread | None = None
+        self._oauth_credentials: tuple[str, str] | None = None
+        self._setup_ui()
+
+    def _setup_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setSpacing(20)
+
+        # Title
+        title = QLabel("Gmail OAuth Setup")
+        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        layout.addWidget(title)
+
+        # Instructions
+        instructions = QTextEdit()
+        instructions.setReadOnly(True)
+        instructions.setMaximumHeight(180)
+        instructions.setHtml(
+            """
+            <p>To connect your Gmail account, you need Google OAuth credentials:</p>
+            <ol>
+                <li>Go to <a href="https://console.cloud.google.com/">Google Cloud Console</a></li>
+                <li>Create a new project (or select existing)</li>
+                <li>Enable the <b>Gmail API</b></li>
+                <li>Go to <b>Credentials</b> → <b>Create Credentials</b> → <b>OAuth client ID</b></li>
+                <li>Select <b>Desktop app</b> as the application type</li>
+                <li>Copy the Client ID and Client Secret below</li>
+            </ol>
+            <p style="color: #888;">Your credentials are stored securely in the macOS Keychain.</p>
+            """
+        )
+        instructions.setStyleSheet("background: transparent; border: none;")
+        layout.addWidget(instructions)
+
+        # Form
+        form = QFormLayout()
+        form.setSpacing(12)
+
+        self.client_id_edit = QLineEdit()
+        self.client_id_edit.setPlaceholderText("xxxxxxxx.apps.googleusercontent.com")
+        form.addRow("Client ID:", self.client_id_edit)
+
+        self.client_secret_edit = QLineEdit()
+        self.client_secret_edit.setPlaceholderText("Your client secret")
+        self.client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("Client Secret:", self.client_secret_edit)
+
+        layout.addLayout(form)
+
+        # Status
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        # Progress bar
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)  # Indeterminate
+        self.progress.hide()
+        layout.addWidget(self.progress)
+
+        # Authorize button
+        self.auth_button = QPushButton("Authorize with Google")
+        self.auth_button.clicked.connect(self._start_oauth)
+        layout.addWidget(self.auth_button)
+
+        layout.addStretch()
+
+    def get_client_id(self) -> str:
+        return self.client_id_edit.text().strip()
+
+    def get_client_secret(self) -> str:
+        return self.client_secret_edit.text().strip()
+
+    def get_credentials(self) -> tuple[str, str] | None:
+        """Get the OAuth credentials after successful auth."""
+        return self._oauth_credentials
+
+    @Slot()
+    def _start_oauth(self) -> None:
+        """Start the OAuth flow."""
+        client_id = self.get_client_id()
+        client_secret = self.get_client_secret()
+
+        if not client_id or not client_secret:
+            self.status_label.setText("Please enter Client ID and Client Secret")
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            return
+
+        self.auth_button.setEnabled(False)
+        self.progress.show()
+        self.status_label.setText("Opening browser for authentication...")
+        self.status_label.setStyleSheet("color: #888;")
+
+        # Run OAuth in background thread
+        self._oauth_thread = threading.Thread(
+            target=self._run_oauth,
+            args=(client_id, client_secret),
+            daemon=True,
+        )
+        self._oauth_thread.start()
+
+        # Check for completion
+        QTimer.singleShot(500, self._check_oauth_complete)
+
+    def _run_oauth(self, client_id: str, client_secret: str) -> None:
+        """Run OAuth flow in background thread."""
+        try:
+            from picomail.platform.oauth import GmailOAuth, OAuthConfig
+
+            config = OAuthConfig(
+                client_id=client_id,
+                client_secret=client_secret,
+            )
+            oauth = GmailOAuth(config)
+            credentials = oauth.authenticate()
+
+            self._oauth_credentials = (
+                credentials.access_token,
+                credentials.refresh_token or "",
+            )
+            self._oauth_error = None
+
+        except Exception as e:
+            logger.error("OAuth failed", error=str(e))
+            self._oauth_credentials = None
+            self._oauth_error = str(e)
+
+    def _check_oauth_complete(self) -> None:
+        """Check if OAuth flow is complete."""
+        if self._oauth_thread and self._oauth_thread.is_alive():
+            # Still running, check again later
+            QTimer.singleShot(500, self._check_oauth_complete)
+            return
+
+        self.progress.hide()
+        self.auth_button.setEnabled(True)
+
+        if self._oauth_credentials:
+            self.status_label.setText("✓ Authorization successful!")
+            self.status_label.setStyleSheet("color: #2ecc71;")
+            self.oauth_complete.emit(*self._oauth_credentials)
+        else:
+            error = getattr(self, "_oauth_error", "Unknown error")
+            self.status_label.setText(f"Authorization failed: {error}")
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            self.oauth_failed.emit(error)
+
+
 class TestConnectionPageWidget(QWidget):
     """Page for testing the connection."""
 
@@ -335,11 +495,24 @@ class TestConnectionPageWidget(QWidget):
         # Store account info for testing
         self._account: Account | None = None
         self._password: str | None = None
+        self._oauth_tokens: tuple[str, str] | None = None
 
-    def set_account_info(self, account: Account, password: str) -> None:
+    def set_account_info(
+        self,
+        account: Account,
+        password: str | None = None,
+        oauth_tokens: tuple[str, str] | None = None,
+    ) -> None:
         """Set account info for connection test."""
         self._account = account
         self._password = password
+        self._oauth_tokens = oauth_tokens
+
+        # For Gmail with OAuth already done, show success immediately
+        if account.backend_type == BackendType.GMAIL and oauth_tokens:
+            self.status_label.setText("✓ Gmail connected successfully!")
+            self.status_label.setStyleSheet("color: #2ecc71;")
+            self.test_button.setText("Verify Connection")
 
     @Slot()
     def _on_test_clicked(self) -> None:
@@ -350,15 +523,23 @@ class TestConnectionPageWidget(QWidget):
         self.test_button.setEnabled(False)
         self.progress.show()
         self.status_label.setText("Connecting...")
+        self.status_label.setStyleSheet("")
 
         # Run test in background
+        from picomail.utils.async_helper import run_async
         run_async(self._test_connection())
 
     async def _test_connection(self) -> None:
         """Test the connection asynchronously."""
+        if not self._account:
+            self.status_label.setText("No account configured")
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            return
+
         try:
             if self._account.backend_type == BackendType.IMAP:
                 from picomail.backends.imap_backend import IMAPBackend
+
                 backend = IMAPBackend(self._account)
 
                 self.status_label.setText("Connecting to server...")
@@ -372,18 +553,34 @@ class TestConnectionPageWidget(QWidget):
 
                 await backend.disconnect()
 
-                self.status_label.setText(
-                    f"Success! Found {len(folders)} folders."
-                )
+                self.status_label.setText(f"✓ Success! Found {len(folders)} folders.")
+                self.status_label.setStyleSheet("color: #2ecc71;")
                 self.connection_tested.emit(True, "Connection successful")
 
-            else:
-                # Gmail - would use OAuth
-                self.status_label.setText("Gmail OAuth not yet implemented")
-                self.connection_tested.emit(False, "Gmail OAuth not yet implemented")
+            elif self._account.backend_type == BackendType.GMAIL:
+                # Test Gmail connection
+                if not self._oauth_tokens:
+                    self.status_label.setText("No OAuth tokens available")
+                    self.status_label.setStyleSheet("color: #ff6b6b;")
+                    self.connection_tested.emit(False, "No OAuth tokens")
+                    return
+
+                # Verify access token works by fetching user profile
+                from picomail.platform.oauth import get_user_email
+
+                try:
+                    email = get_user_email(self._oauth_tokens[0])
+                    self.status_label.setText(f"✓ Connected as {email}")
+                    self.status_label.setStyleSheet("color: #2ecc71;")
+                    self.connection_tested.emit(True, f"Connected as {email}")
+                except Exception as e:
+                    self.status_label.setText(f"Gmail verification failed: {e}")
+                    self.status_label.setStyleSheet("color: #ff6b6b;")
+                    self.connection_tested.emit(False, str(e))
 
         except Exception as e:
             self.status_label.setText(f"Connection failed: {e}")
+            self.status_label.setStyleSheet("color: #ff6b6b;")
             self.connection_tested.emit(False, str(e))
 
         finally:
@@ -396,13 +593,22 @@ class AccountWizard(QDialog):
 
     account_created = Signal(object)  # Account
 
+    # Page indices
+    PAGE_TYPE = 0
+    PAGE_EMAIL = 1
+    PAGE_IMAP = 2
+    PAGE_PASSWORD = 3
+    PAGE_GMAIL_OAUTH = 4
+    PAGE_TEST = 5
+
     def __init__(self, db: Database, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.db = db
         self._account: Account | None = None
+        self._oauth_tokens: tuple[str, str] | None = None
 
         self.setWindowTitle("Add Account")
-        self.setMinimumSize(500, 400)
+        self.setMinimumSize(550, 480)
         self._setup_ui()
 
     def _setup_ui(self) -> None:
@@ -423,11 +629,17 @@ class AccountWizard(QDialog):
         self.imap_page = IMAPConfigPageWidget()
         self.pages.addWidget(self.imap_page)
 
-        # Page 3: Password
+        # Page 3: Password (for IMAP)
         self.password_page = PasswordPageWidget()
         self.pages.addWidget(self.password_page)
 
-        # Page 4: Test connection
+        # Page 4: Gmail OAuth
+        self.gmail_oauth_page = GmailOAuthPageWidget()
+        self.gmail_oauth_page.oauth_complete.connect(self._on_oauth_complete)
+        self.gmail_oauth_page.oauth_failed.connect(self._on_oauth_failed)
+        self.pages.addWidget(self.gmail_oauth_page)
+
+        # Page 5: Test connection
         self.test_page = TestConnectionPageWidget()
         self.test_page.connection_tested.connect(self._on_connection_tested)
         self.pages.addWidget(self.test_page)
@@ -456,55 +668,102 @@ class AccountWizard(QDialog):
     def _go_back(self) -> None:
         """Go to previous page."""
         current = self.pages.currentIndex()
-        if current > 0:
+
+        if current == self.PAGE_TEST:
+            # Go back depends on account type
+            if self.type_page.get_selected_type() == BackendType.GMAIL:
+                self.pages.setCurrentIndex(self.PAGE_GMAIL_OAUTH)
+            else:
+                self.pages.setCurrentIndex(self.PAGE_PASSWORD)
+        elif current == self.PAGE_GMAIL_OAUTH:
+            self.pages.setCurrentIndex(self.PAGE_EMAIL)
+        elif current > 0:
             self.pages.setCurrentIndex(current - 1)
-            self._update_buttons()
+
+        self._update_buttons()
 
     def _go_next(self) -> None:
         """Go to next page."""
         current = self.pages.currentIndex()
 
         # Validate current page
-        if current == 0:
+        if current == self.PAGE_TYPE:
             # Account type - just proceed
             pass
-        elif current == 1:
+
+        elif current == self.PAGE_EMAIL:
             # Email page - validate
-            if not self.email_page.get_email():
-                QMessageBox.warning(self, "Error", "Please enter an email address.")
+            email = self.email_page.get_email()
+            if not email:
+                self._show_inline_error(self.email_page, "Please enter an email address.")
                 return
-            # Auto-fill IMAP settings
-            self.imap_page.set_from_email(self.email_page.get_email())
-        elif current == 2:
+            if "@" not in email:
+                self._show_inline_error(self.email_page, "Please enter a valid email address.")
+                return
+
+            # Route based on account type
+            if self.type_page.get_selected_type() == BackendType.GMAIL:
+                self.pages.setCurrentIndex(self.PAGE_GMAIL_OAUTH)
+                self._update_buttons()
+                return
+            else:
+                # Auto-fill IMAP settings
+                self.imap_page.set_from_email(email)
+
+        elif current == self.PAGE_IMAP:
             # IMAP config - validate
             config = self.imap_page.get_config()
             if not config.host:
-                QMessageBox.warning(self, "Error", "Please enter an IMAP server.")
+                self._show_inline_error(self.imap_page, "Please enter an IMAP server.")
                 return
-        elif current == 3:
+
+        elif current == self.PAGE_PASSWORD:
             # Password - prepare for test
+            if not self.password_page.get_password():
+                self._show_inline_error(self.password_page, "Please enter your password.")
+                return
             self._prepare_account()
-            self.test_page.set_account_info(self._account, self.password_page.get_password())
-        elif current == 4:
+            if self._account:  # Type guard
+                self.test_page.set_account_info(
+                    self._account,
+                    password=self.password_page.get_password(),
+                )
+
+        elif current == self.PAGE_GMAIL_OAUTH:
+            # Gmail OAuth - check if we have tokens
+            if not self._oauth_tokens:
+                self._show_inline_error(
+                    self.gmail_oauth_page,
+                    "Please complete authorization first.",
+                )
+                return
+            self._prepare_account()
+            if self._account:  # Type guard
+                self.test_page.set_account_info(
+                    self._account,
+                    oauth_tokens=self._oauth_tokens,
+                )
+
+        elif current == self.PAGE_TEST:
             # Test complete - finish
             self._finish()
             return
 
-        # Skip IMAP config page for Gmail
-        if current == 1 and self.type_page.get_selected_type() == BackendType.GMAIL:
-            # Skip to test page (Gmail uses OAuth)
-            self.pages.setCurrentIndex(4)
-        else:
-            self.pages.setCurrentIndex(current + 1)
-
+        self.pages.setCurrentIndex(current + 1)
         self._update_buttons()
+
+    def _show_inline_error(self, page: QWidget, message: str) -> None:
+        """Show inline error on a page (non-blocking)."""
+        # For now, use status bar style messaging
+        # TODO: Add inline error labels to pages
+        QMessageBox.warning(self, "Validation Error", message)
 
     def _update_buttons(self) -> None:
         """Update navigation button states."""
         current = self.pages.currentIndex()
         self.back_button.setEnabled(current > 0)
 
-        if current == 4:
+        if current == self.PAGE_TEST:
             self.next_button.setText("Finish")
         else:
             self.next_button.setText("Next")
@@ -518,7 +777,10 @@ class AccountWizard(QDialog):
             gmail_config = None
         else:
             imap_config = None
-            gmail_config = GmailConfig()
+            gmail_config = GmailConfig(
+                client_id=self.gmail_oauth_page.get_client_id(),
+                client_secret=self.gmail_oauth_page.get_client_secret(),
+            )
 
         self._account = Account(
             name=self.email_page.get_name() or self.email_page.get_email(),
@@ -527,6 +789,19 @@ class AccountWizard(QDialog):
             imap_config=imap_config,
             gmail_config=gmail_config,
         )
+
+    @Slot(str, str)
+    def _on_oauth_complete(self, access_token: str, refresh_token: str) -> None:
+        """Handle successful OAuth."""
+        self._oauth_tokens = (access_token, refresh_token)
+        self.next_button.setEnabled(True)
+        logger.info("Gmail OAuth completed")
+
+    @Slot(str)
+    def _on_oauth_failed(self, error: str) -> None:
+        """Handle OAuth failure."""
+        self._oauth_tokens = None
+        logger.error("Gmail OAuth failed", error=error)
 
     @Slot(bool, str)
     def _on_connection_tested(self, success: bool, message: str) -> None:
@@ -541,14 +816,19 @@ class AccountWizard(QDialog):
         # Save account to database
         self.db.save_account(self._account)
 
-        # Save password to keychain
-        password = self.password_page.get_password()
-        if password:
-            creds = CredentialManager(self._account.id)
-            creds.save_imap_password(password)
+        # Save credentials to keychain
+        creds = CredentialManager(self._account.id)
+
+        if self._account.backend_type == BackendType.IMAP:
+            password = self.password_page.get_password()
+            if password:
+                creds.save_imap_password(password)
+        elif self._account.backend_type == BackendType.GMAIL and self._oauth_tokens:
+            creds.save_oauth(self._oauth_tokens[0], self._oauth_tokens[1])
 
         # Emit signal
         self.account_created.emit(self._account)
+        logger.info("Account created", email=self._account.email, type=self._account.backend_type)
 
         self.accept()
 

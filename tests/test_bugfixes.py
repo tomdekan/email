@@ -275,6 +275,8 @@ class TestMessageListTableClearing:
                     widget.empty_icon = MagicMock()
                     widget.empty_title = MagicMock()
                     widget.empty_subtitle = MagicMock()
+                    widget.loading_spinner = MagicMock()
+                    widget.empty_action_button = MagicMock()
 
                     # Call set_messages with empty list
                     widget.set_messages([])

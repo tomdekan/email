@@ -6,13 +6,15 @@ from datetime import UTC, datetime
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Qt, Signal
 from PySide6.QtGui import QFont, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
     QLabel,
     QMenu,
+    QProgressBar,
+    QPushButton,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -74,6 +76,7 @@ class MessageList(QWidget):
     # Signals
     message_selected = Signal(object)  # Message
     message_double_clicked = Signal(object)  # Message
+    compose_requested = Signal()  # Request to compose new message
 
     # Actions triggered by keybindings
     reply_requested = Signal(object)  # Message
@@ -185,6 +188,14 @@ class MessageList(QWidget):
         empty_layout = QVBoxLayout(self.empty_widget)
         empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
+        # Loading spinner (hidden by default)
+        self.loading_spinner = QProgressBar()
+        self.loading_spinner.setRange(0, 0)  # Indeterminate
+        self.loading_spinner.setMaximumWidth(200)
+        self.loading_spinner.setTextVisible(False)
+        self.loading_spinner.hide()
+        empty_layout.addWidget(self.loading_spinner, alignment=Qt.AlignmentFlag.AlignCenter)
+
         self.empty_icon = QLabel()
         self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_icon.setStyleSheet("font-size: 48px;")
@@ -202,6 +213,32 @@ class MessageList(QWidget):
         self.empty_subtitle.setStyleSheet("font-size: 14px; color: #666; margin-top: 8px;")
         self.empty_subtitle.setWordWrap(True)
         empty_layout.addWidget(self.empty_subtitle)
+
+        # Action button (hidden by default)
+        self.empty_action_button = QPushButton()
+        self.empty_action_button.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #3b82f6;
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 10px 24px;
+                font-size: 14px;
+                font-weight: bold;
+                margin-top: 16px;
+            }
+            QPushButton:hover {
+                background-color: #2563eb;
+            }
+            QPushButton:pressed {
+                background-color: #1d4ed8;
+            }
+            """
+        )
+        self.empty_action_button.hide()
+        self.empty_action_button.clicked.connect(self._on_empty_action_clicked)
+        empty_layout.addWidget(self.empty_action_button, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self.stack.addWidget(self.empty_widget)
 
@@ -266,27 +303,46 @@ class MessageList(QWidget):
 
         if state_type == EmptyStateType.NONE:
             self.stack.setCurrentIndex(0)
+            self.loading_spinner.hide()
+            self.empty_action_button.hide()
             return
 
         # Configure empty state content based on type
         if state_type == EmptyStateType.LOADING:
-            self.empty_icon.setText("⏳")
+            self.empty_icon.hide()
+            self.loading_spinner.show()
             self.empty_title.setText("Loading messages...")
-            self.empty_subtitle.setText("Please wait")
+            self.empty_subtitle.setText("")
+            self.empty_action_button.hide()
         elif state_type == EmptyStateType.NO_MESSAGES:
+            self.loading_spinner.hide()
+            self.empty_icon.show()
             self.empty_icon.setText("📭")
             self.empty_title.setText("No messages")
             self.empty_subtitle.setText("This folder is empty")
+            self.empty_action_button.setText("Compose Message")
+            self.empty_action_button.show()
         elif state_type == EmptyStateType.NO_SEARCH_RESULTS:
+            self.loading_spinner.hide()
+            self.empty_icon.show()
             self.empty_icon.setText("🔍")
             self.empty_title.setText("No results found")
             self.empty_subtitle.setText("Try different search terms")
+            self.empty_action_button.hide()
         elif state_type == EmptyStateType.ALL_CAUGHT_UP:
+            self.loading_spinner.hide()
+            self.empty_icon.show()
             self.empty_icon.setText("🎉")
             self.empty_title.setText("All caught up!")
             self.empty_subtitle.setText("No unread messages in your inbox")
+            self.empty_action_button.setText("Compose Message")
+            self.empty_action_button.show()
 
         self.stack.setCurrentIndex(1)
+
+    def _on_empty_action_clicked(self) -> None:
+        """Handle empty state action button click."""
+        self.compose_requested.emit()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         """Handle vim-style keybindings."""

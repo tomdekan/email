@@ -12,7 +12,7 @@ Some highlights that turned out well:
 - **Vim keybindings** - full vim-style navigation and compose editing
 - **Maildir storage** - messages stored as plain files, fully hackable
 
-However, there are numerous UX friction points throughout. The app works, but the polish isn't there. Smoothing out these edges would take more time than I'm willing to invest right now. I may revisit this in the future with a lighter architecture, but for now I'm stepping away.
+The app works, but requires polish. Smoothing out these edges would more time than I'm willing to invest now.
 
 **If you enjoy hacking on desktop apps**, this could be a good starting point for a lightweight, hackable macOS-native email client. The codebase is clean, fully typed Python, and the architecture (Qt + async backends + Maildir) is solid. Fork it and make it your own.
 
@@ -97,6 +97,3 @@ Backends
 └── GmailBackend: Google API with OAuth2
 ```
 
-## License
-
-MIT
